@@ -1,0 +1,37 @@
+# Compare the same Python paths on both sides, including acceptance code moved outside RL.
+production = "titaninfra/"
+acceptance = "internal/scripts/gpu_tests/rl/"
+scripts = "internal/scripts/"
+# Within each of these packages, direct children own their private members.
+private_packages = ["titaninfra.models", "titaninfra"]
+
+[[boundary]]
+code = "ARCH01"
+source = "titaninfra.*"
+targets = ["internal.scripts", "internal.tests", "tests"]
+reason = "生产代码依赖验收脚本或测试"
+
+[[boundary]]
+code = "ARCH02"
+source = "titaninfra.data.*"
+targets = ["titaninfra.rl", "titaninfra.engine", "titaninfra.optimizers", "titaninfra.trainer"]
+reason = "输入管道依赖训练策略或执行后端"
+
+[[boundary]]
+code = "ARCH03"
+source = "titaninfra.models.*.kernels"
+targets = ["titaninfra.config.rl", "titaninfra.config.gpu", "titaninfra.rl",
+           "titaninfra.config.GRPOConfig", "titaninfra.config.SyncConfig", "titaninfra.config.DisjointGPUConfig"]
+reason = "模型算子决定 RL 算法、调度或资源布局"
+
+[[boundary]]
+code = "ARCH04"
+source = "titaninfra.checkpointing.*"
+targets = ["titaninfra.engine"]
+reason = "持久化反向依赖执行引擎"
+
+[[boundary]]
+code = "ARCH05"
+source = "titaninfra.models.*"
+targets = ["titaninfra.engine", "titaninfra.trainer"]
+reason = "模型依赖训练引擎"

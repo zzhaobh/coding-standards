@@ -1,0 +1,31 @@
+name: Check skills
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --only-binary=:all: ruff==0.16.7
+      - run: ruff format --check . && ruff check .
+      - run: python -B -m unittest discover -s tests -v
+      - name: Compare against the previous branch tip or PR base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD' }}
+        run: |
+          if [[ "$BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then BASE_SHA=HEAD; fi
+          python -B skills/engineering-review/scripts/review.py --base "$BASE_SHA" --full
