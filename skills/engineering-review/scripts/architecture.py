@@ -99,7 +99,7 @@ class Policy:
                     yield path, ref.line, rule["code"], f"{rule['reason']} → {symbol}"
         if ref.member.startswith("_") and not ref.member.startswith("__"):
             if self.crosses_boundary(source, ref.target):
-                yield path, ref.line, "ARCH06", f"跨域私有引用 {ref.target} → {ref.member}"
+                yield path, ref.line, "ARCH06", f"Cross-module private import {ref.target} → {ref.member}"
 
     def crosses_boundary(self, source, target):
         scripts = self.scripts.replace("/", ".")

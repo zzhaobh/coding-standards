@@ -1,34 +1,51 @@
-# 用证据决定要改什么
+# Review report reference
 
-## 从症状到最小改动
+## Choose a baseline
 
-一次只选择能回答当前问题的手段。先用仓库已有工具。不要自动联网、上传源码、开启云端向量服务、改写钩子或安装工具。可选分析器缺失时说明未执行的部分。
+| Option | Scope |
+| --- | --- |
+| `--base REF` | Compare a Git commit with the final working tree. Includes staged, unstaged, deleted, and untracked non-ignored Python files. The index is not reviewed separately. |
+| `--snapshot` | Write a local JSON baseline with file hashes, paths, symbols, findings, and dependency edges. Treat it as private because diagnostics can reveal source details. |
+| `--since FILE` | Compare against a snapshot from the same checkout. The stored schema, rule selection, policy hash, Ruff version, and complexity limit must match. All edits in the interval count, regardless of author. |
+| `--full` | Analyze all Git-visible Python files and compare graph metrics. This also reports existing findings in unchanged files. |
+| `--history N` | Inspect the last N non-merge commits from HEAD. Skip commits with more than 30 changed paths. Report up to 20 Python file pairs edited together at least twice, with the individual counts. |
+| `--json` | Return the complete report, including the full diagnostic delta. The terminal summary shows selected findings. |
 
-| 需要验证的判断 | 可用动作 | 停止条件 |
-|---|---|---|
-| 一项变化需要同步编辑许多文件 | 用 `--history 300` 找文件对，再用 `git log --no-merges -- pathA pathB` 和 `git show <sha>` 读具体变更 | 找到一条被多个模块掌握的业务规则，或确认它们只是同一版本一起发布 |
-| 依赖图出现回路 | 查看 JSON 中 `graph.cycles_on_added_edges`。用 Grimp 的 `find_shortest_chain` 和 `get_import_details` 查具体位置；已有 Import Linter 项目运行 `lint-imports` | 说清边提供哪个结果、移除后是否仍经其他路径到达同一对象 |
-| 重复实现值得合并 | 已安装 jscpd 时先 `jscpd --reporters ai --summary <dir>`。再对少量候选试 `--ignore-identifiers --min-tokens 70` 或 `--similarity`。使用支持这些参数的版本 | 能对齐输入、异常、精度、状态提交时机与输出格式。差异只靠一串开关才能表达时保持分离 |
-| 一段逻辑的调用方不明确 | 使用现有 Code Review Graph 索引、basedpyright 引用查找、`rg` 或 `ast-grep run --lang python -p 'resolve($$$)' <dir>` | 从公开入口走到执行点、恢复入口和相关测试。读一次动态绑定，不由无引用推断可删 |
-| 已确认的错误容易再犯 | 能用配置表达的依赖方向优先写入现有策略。特定符号可用 Ruff TID251。控制流模式可在已有 Semgrep 规则目录添加正常、错误、相似但合法三种输入，再运行 `semgrep --test <rules>` | 每个新增规则都在坏样本命中，并放行独立合法样本 |
-| 调用图有路径，但实际何时执行不明 | 在获准的最小复现上，用既有跟踪器或 VizTracer 检查调用次数、顺序与阶段 | 分清初始化、热路径和异常恢复。性能数据来自未跟踪的同负载运行 |
+By default the analyzer reviews changed Python paths only. It skips symlinked files and does not descend into Git submodules. History uses the paths recorded at the time of each commit. It does not follow renames. If files changed, each reported pair includes at least one changed path. Otherwise the search covers the entire repository.
 
-静态检查使用 Ruff 的 `E9`、`F`、`B006`、`B023`、`B904`、`C901`、`PLR0912` 与 `PLR0915`。为前后可比，它对临时副本使用相同的独立配置和 `py312` 语法目标，关闭缓存和修复，忽略 `noqa` 抑制。诊断是待核实的问题。仓库自己的 Ruff 规则、格式、类型和测试仍需单独运行。不要批量改写风格或用豁免消除回归。
+## Understand findings
 
-## 怎样读报告
+Ruff checks temporary copies with `E9`, `F`, `B006`, `B023`, `B904`, `C901`, `PLR0912`, and `PLR0915`. Both sides use the same isolated configuration, a Python 3.12 syntax target, no cache, and no fixes. The comparison ignores `noqa` suppressions. Run the project's native lint, formatting, type, and test commands separately.
 
-- `--base REF` 比较 Git 提交与当前可见工作树，包括暂存、未暂存、删除和未跟踪的非忽略 Python 文件。以最终工作树内容为准，未单独审计 index。普通文件之外的链接和子模块不展开。
-- `--snapshot` 生成本地 JSON，包含文件内容摘要、路径、符号、诊断和边。诊断可能透露代码细节。不要发布快照。`--since FILE` 拒绝不同工作树、规则版本、策略文件、Ruff 或复杂度阈值。它比较整个时间窗口，不能区分并发作者。
-- `--max-complexity 10` 是初始审查线，可按项目调整。相同规则、文件、词法作用域和消息的诊断按出现次数配对。复杂度、分支和语句超限后比较实测值。函数改名或搬迁按移除和新增记录，必须复查行为是否相同。`removed` 不等于缺陷已修复。
-- `--history N` 分析当前 HEAD 以前含 HEAD 的 N 个非合并提交。跳过超过 30 个路径的提交，按原路径统计共同修改至少两次的前 20 对。优先查看涉及改动文件的配对，无改动时列全仓。不会跨改名追溯，也不会据此改变退出码。
-- `--full` 计算全仓和按策略选出的范围。`combined` 对前后版本使用同一个集合，含变更路径、验收目录及直接导入该目录的调用方。新增、删除边单列。所有统计发生在 Git 可见的 Python 文件范围内。
-- `direct` 是范围内、入站、出站边的和。`reachable` 只在范围内部按不同模块有序对去重，`indirect_only` 排除直接边。`largest_scc` 是最大互相可达组，孤立节点为 1。`excluding_types` 对生产范围或默认全仓排除仅出现在常见 `TYPE_CHECKING` 正分支中的导入。
-- 导入图包括相对导入、函数内导入、明确字符串的 `importlib.import_module` 和 `__import__`。优先按仓库根映射模块，也识别没有 `src/__init__.py` 的常规 `src/` 布局。仅对带主入口守卫的脚本，在找不到目标时再查脚本同目录。分析过程不执行模块。包导出、多个源码根、条件导入、别名反射、平台和运行时注入会影响解释。循环样例只展示最多五条涉及新增边的返回路径，可能属于原有循环组。
-- 入口通过常见 `if __name__ == "__main__"` 守卫识别。私有检查关注跨域显式导入。模块属性访问、动态 `getattr`、测试替换和命令行子进程需结合真实调用方另查。
+The analyzer matches findings by file, rule, lexical scope, and message, pairing repeated occurrences one at a time. Line shifts alone do not produce a new finding. For excessive complexity, branches, and statements, the comparison uses the measured value when Ruff reports it.
 
-## 自定义项目规则
+| Change with `--max-complexity 10` | Result | Exit code if this is the only change |
+| --- | --- | --- |
+| 9 to 12 | `new` | `1` |
+| 12 to 16 | `worse` | `1` |
+| 15 to 12 | `improved` | `0` |
+| 12 to 9 | `removed` | `0` |
 
-给 `--policy` 传一个 TOML 文件。`source` 用点分模块名匹配 shell 通配符，`targets` 匹配包、模块或导入符号及其后代。规则必须带唯一代码、来源、目标和理由。下面只演示一个依赖方向。
+A rename or move can appear as removal and addition. Inspect the new location before counting a fix. Graph growth and historical co-changes do not affect the exit code. Exit `2` indicates an incomplete review.
+
+## Read the dependency graph
+
+Each node is a Python file. An edge points from the importer to the imported file. Repeated imports between the same files count once.
+
+- `repository` covers the entire checkout. A policy can also define `production` and `acceptance` directories.
+- `combined` uses the same path set on both sides. It includes changed paths, the acceptance directory, and files that directly import that directory in either revision. `added` and `removed` list edges touching this set.
+- `internal` counts edges inside the scope. `incoming` and `outgoing` cross its boundary. `direct` is the sum of all three.
+- `reachable` counts distinct ordered pairs of different files connected within the scope. `indirect_only` excludes direct edges. `largest_scc` gives the size of the largest strongly connected component. A lone node counts as one.
+- `excluding_types` drops edges seen only in the positive branch of `if TYPE_CHECKING` or `if typing.TYPE_CHECKING`. It covers the production directory when configured and otherwise the repository.
+- `cycles_on_added_edges` shows up to five return paths for newly added edges after excluding type-only imports. A new edge can join modules already in a cycle.
+
+The parser recognizes relative imports, imports inside functions, and literal absolute names in `importlib.import_module` and `__import__`. It resolves modules from the repository root and supports a conventional `src/` tree when `src/__init__.py` is absent. For scripts with an `if __name__ == "__main__"` guard, it also checks the script directory for unresolved imports.
+
+Static resolution has limits. Inspect re-exports, multiple source roots, platform checks, aliases, runtime injection, attribute access, test doubles, and subprocess calls separately. Confirm a real caller before deleting code.
+
+## Write a project policy
+
+Pass a TOML file with `--policy FILE`. Use repository-relative directory paths ending in `/`. Each rule needs a unique code, a reason, a source glob over dotted module names, and one or more target prefixes. A prefix matches a package, module, or explicitly imported symbol and its descendants.
 
 ```toml
 production = "store/"
@@ -38,7 +55,20 @@ private_packages = ["store"]
 code = "STORE01"
 source = "store.domain.*"
 targets = ["store.http", "store.persistence"]
-reason = "领域计算直接依赖传输或存储实现"
+reason = "Domain logic imports a transport or storage implementation"
 ```
 
-开始时选择一条确实反复出错的边。通过两个真实案例校准后再扩大范围。对有意共享的协议和基础类型，不强行要求绝对独立。
+This rule flags `from store.http import Client` inside `store.domain.orders`. The reverse import is allowed. Regular boundary rules skip type-only imports. The built-in `ARCH06` checks explicit private imports across immediate children of `private_packages` and between modules under `scripts`. It also checks type-only imports. List more specific packages first.
+
+## Follow up on a finding
+
+Start with tools already in the repository. Ask which evidence could change the decision before adding a tool. Keep source code local. Avoid installing tools, changing hooks, or contacting external services without authorization.
+
+| Question | Useful evidence |
+| --- | --- |
+| Why do two files change together? | Use `git log --no-merges -- pathA pathB` and `git show <sha>`. Look for a shared rule or a routine release change. |
+| Which import closes a cycle? | Inspect `graph.cycles_on_added_edges`. Grimp's `find_shortest_chain` and `get_import_details` can identify the path. Run `lint-imports` if the project already has Import Linter contracts. |
+| Can two implementations share code? | Start with exact matches from jscpd. On versions that support them, use `--ignore-identifiers` or `--similarity` on a small candidate set. Compare precision, errors, and state transitions before extracting code. |
+| Who calls this operation? | Follow definitions and references with basedpyright, Code Review Graph, `rg`, or `ast-grep run --lang python -p 'resolve($$$)' <dir>`. Inspect runtime registration and recovery paths. |
+| How can we prevent a repeat? | Prefer an existing policy. Consider Ruff `TID251` for a specific symbol or `semgrep --test <rules>` for an existing structural rule. Include an invalid input, a valid lookalike, and an intentional exception. |
+| When does this path run? | Use an existing tracer or VizTracer on an authorized reproducer. Separate startup, steady state, and recovery. Benchmark without tracing. |

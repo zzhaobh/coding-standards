@@ -289,16 +289,22 @@ def review(args):
 
 
 def summarize(report: dict):
-    print(report["mode"], report["base"][:12], report["ruff"], "C901 >", report["threshold"])
     print(
-        "Changed Python paths", len(report["changed"]), "files", report["files"], "lines", report["lines"]
+        f"Review ({report['mode']}) against {report['base'][:12]} | {report['ruff']} | "
+        f"C901 > {report['threshold']}"
+    )
+    print(
+        f"Changed Python paths {len(report['changed'])} | "
+        f"Files {report['files'][0]} → {report['files'][1]} | Lines {report['lines'][0]} → {report['lines'][1]}"
     )
     delta = report["delta"]
-    print("Findings", report["findings"], {k: len(v) for k, v in delta.items()})
+    counts = " | ".join(f"{len(items)} {key}" for key, items in delta.items())
+    print(f"Findings {report['findings'][0]} → {report['findings'][1]} | {counts}")
     for issue in (delta["worse"] + delta["new"])[:20]:
-        print(f"{issue['path']}:{issue['line']} {issue['rule']} {issue['scope']} {issue['message']}")
+        where = f" in {issue['scope']}" if issue["scope"] else ""
+        print(f"{issue['path']}:{issue['line']} {issue['rule']}{where} | {issue['message']}")
     if report["complexity"]:
-        print("Highest complexity in scope")
+        print("Highest cyclomatic complexity above the threshold")
         for issue in report["complexity"][:5]:
             print(f"{issue['path']}:{issue['line']} {issue['scope']} {issue['value']}")
     for name, values in report.get("graph", {}).items():

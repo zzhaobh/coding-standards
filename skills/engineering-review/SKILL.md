@@ -1,42 +1,42 @@
 ---
 name: engineering-review
-description: Review coding changes, Python complexity, dependency boundaries, repeated implementations and regressions. Use when developing or refactoring Python, reviewing architecture or a PR, or tracing technical debt. 适用于开发前后对照、工程规范检查、代码审查和重构验收。
+description: Review Python changes for complexity, duplicate decisions, dependency cycles, and regressions. Use during development, refactoring, pull request review, and technical debt analysis to compare the working tree with a commit or a pre-edit snapshot.
 ---
 
-# 工程审查
+# Engineering Review
 
-围绕用户要改变的行为开展一次审查。先说明谁做决定、谁消费结果、哪条断言能证明做对了。对小改动只走相关步骤。审查请求默认只读，实施请求才改代码。
+Start with a behavior that must hold. Identify who makes the decision, which caller relies on it, and what assertion would fail if it changed. Keep reviews read-only unless the user asks for implementation. For a small change, use only the relevant checks.
 
-## 动手前
+## Establish a baseline
 
-1. 读取目标仓库的贡献规范和已有检查。确认目标函数的真实调用方、一个正常输入、一个应失败的输入。记录不能变的接口、顺序、数据或异常。
-2. 区分用户已有工作和本次任务。常规审查用 `--base HEAD`，PR 使用目标分支与当前分支的合并基点。已有未提交改动时，开工前用 `--snapshot` 保存本地基线。不要为了基线清理、提交或暂存用户代码。
-3. 使用本 Skill 下的 [review.py](scripts/review.py)。`REVIEW` 指向该文件的绝对路径，工作目录为目标 Git 仓库。需要 Python 3.12+、Git 和 PATH 中的 Ruff。缺工具时保留可做的人工检查，报告未验证项。
+1. Read the repository's contribution guide and existing checks. Find a real caller, a valid input, and an input that should fail. Record observable contracts such as output, ordering, state transitions, and exceptions.
+2. Use `--base HEAD` for local edits or the merge base with the target branch for a pull request. If there are unrelated edits, capture a snapshot before starting. Leave existing work and the Git index intact.
+3. Set `REVIEW` to the absolute path of [review.py](scripts/review.py) in this skill. Run it inside the target Git repository with Python 3.12+, Git, and Ruff on `PATH`. If a tool is unavailable, continue with the checks you can perform and identify the missing evidence.
 
 ```bash
 before="$(mktemp)"
 python3.12 -B "$REVIEW" --snapshot > "$before"
-# 编辑后仅比较本轮变化
+# After editing, compare this checkout with the saved baseline.
 python3.12 -B "$REVIEW" --since "$before"
 ```
 
-快照含文件名、摘要和诊断，放在仓库外。检查完成后只清理本次创建的临时文件。对于 TitanInfra，使用配套 Skill 给出的 `--policy`，前后保持一致。已有同等检查时复用结果。
+Keep the snapshot outside the repository. It includes paths, hashes, and diagnostics. Remove only the temporary file you created when the review ends. For TitanInfra, pass the same `--policy` on both runs. Reuse existing results when they cover the same revision, scope, and rules.
 
-## 根据发现决定下一步
+## Investigate the change
 
-| 信号 | 沿调用链核实 | 采取的动作 |
-|---|---|---|
-| 圈复杂度或分支增加 | 列出变化的业务决定，分别定位输入、决策和副作用 | 先消除重复判断和无效分支。一个只换名字或传参的函数没有分担决策 |
-| 相似代码 | 对照两处输入、失败条件、顺序、状态提交和序列化格式 | 共享完全相同的操作。独立测试预期、不同更新时机和仅看起来相似的代码保持独立 |
-| 新跨层依赖或循环 | 在 `--full --json` 里追新增边和返回路径，找到具体符号及调用者 | 先尝试向调用方传已有结果。删除候选模块后，复杂度若散落到多个调用方，保留该模块 |
-| 隐式契约 | `--history 300` 查常一起修改的文件，再读实际提交 | 找出一处修改必须同步到另一处的原因。仅凭共改频率不判断归属 |
-| 接口变动 | 沿定义、别名、工厂、序列化、恢复和测试查影响面 | 用真实入口复现，保留兼容读取和独立坏样本 |
+| Signal | Check the evidence | Decide what to change |
+| --- | --- | --- |
+| Complexity or branch count increased | List the new decisions, their inputs, and their side effects. | Remove repeated checks and unreachable cases first. Extract a function only if it owns a coherent operation. |
+| Two implementations look alike | Compare inputs, errors, ordering, commit points, precision, and serialized output. | Share the common operation when its contract matches. Keep independent test expectations and distinct state transitions separate. |
+| A dependency crosses a boundary or closes a cycle | Use `--full --json` to find the new edge and any return path. Locate the imported symbol and its caller. | Try passing an existing result. Keep a module if removing it would force several callers to reimplement the decision. |
+| Distant files often change together | Use `--history 300` to find candidates and read the relevant commits. | Identify the actual rule that forces two edits. A shared release schedule can also explain the pattern. |
+| A public interface changed | Follow aliases, factories, serialization, recovery, and tests. | Reproduce the change through a real entry point. Retain compatible readers and independent failure cases. |
 
-需要重复检测、调用图、规则编写或指标解释时查阅[证据与工具](references/evidence.md)。只引入能回答当前问题的工具。不要因某工具给出分数而改写业务逻辑。
+See the [report reference](references/evidence.md) for metric definitions, custom policy examples, and optional tools. Pick a tool only when its result could change the decision.
 
-## 交付前
+## Verify and report
 
-- 按目标仓库配置做原生 lint、格式检查、类型检查和受影响测试。独立脚本额外比较统一规则。用 `--full` 审核跨目录迁移、重导出和依赖方向。
-- 对比同一场景的成功结果和失败原因。检查子类、动态注册和运行时绑定，静态图无法证明未调用。碰到性能敏感路径，使用同负载独立测量。
-- 输出一份按影响排序的报告。每项给出 `文件:行号 → 调用者 → 失败条件或维护代价 → 最小修复 → 复测结果`。区分既有问题、本轮新增、已改善和未验证。标出工具错误及未覆盖路径。
-- 退出码 `0` 表示未发现新增或恶化的诊断，`1` 表示需要审查，`2` 表示检查未完成。不要用改名、转发、移动文件、关闭规则或降低测试强度消除报告。
+- Run the project's own formatter checks, lint, type checks, and affected tests. Use `--full` to account for moved code and changes in dependency direction.
+- Compare both successful results and expected failures. Check subclasses, dynamic registration, and runtime bindings before treating code as unused. Benchmark hot paths separately with matched inputs.
+- Rank findings by impact. For each, give the file and line, caller, failure condition or maintenance cost, smallest useful fix, and verification result. Separate pre-existing findings, regressions, improvements, and unverified paths.
+- Exit `0` means no new or worsened findings, `1` flags a regression for review, and `2` means the check was incomplete. Renaming or moving code, adding forwarding functions, suppressing rules, or weakening tests can hide a regression. Verify the behavior directly.
