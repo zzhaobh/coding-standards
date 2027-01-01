@@ -31,6 +31,37 @@ Match the model, input sequence, hardware topology, compilation state, precision
 
 Include rejected work, waits, and draining in elapsed time. Report peak memory and keep raw measurements. A window with zero effective updates cannot demonstrate success. Separate traced diagnostic runs from untraced benchmarks. If matching hardware, workloads, or baselines are unavailable, name the remaining uncertainty. Obtain authorization before starting remote work.
 
+## Compare training receipts
+
+Keep the original receipts. Work on local copies, adding the verified `workload` and `peak_allocated_mib` if the native benchmark stores them separately. Keep the workload descriptor identical across runs. Include seeds, ordering, and hardware identity in the input and topology descriptions. Record the implementation change under test outside that descriptor. For example, a fixed-work receipt could contain the following synthetic measurements.
+
+```json
+{
+  "workload": {
+    "model": "example",
+    "inputs": "ordered-fixture-A-seed-42",
+    "topology": "2 GPUs, DP2",
+    "precision": "bf16",
+    "compile": false,
+    "window": "committed steps 11 through 30",
+    "validation": 10,
+    "checkpoint": 20
+  },
+  "seconds": 20,
+  "allocated_gpu_seconds": 40,
+  "effective_actions": 10000,
+  "effective_updates": 20,
+  "peak_allocated_mib": 2048,
+  "traced": false
+}
+```
+
+```bash
+python -B "$REVIEW" --benchmark before.json after.json --tolerance 1 --json
+```
+
+The CLI also accepts `wall_seconds` and `effective_loss_tokens` from a utilization window. Keep the same definition of effective work in both receipts. Use peak allocated memory consistently. A device sampler's total used memory measures something different. The example yields 500 useful tokens/s and two GPU-seconds per effective update. Traced runs, invalid measurements, and mismatched workload descriptors return exit 2. Throughput drops or increases in cost or peak memory above the tolerance return exit 1. The default is one percent. This threshold is a review trigger. Inspect raw values, uncertainty, and task quality before accepting any improvement.
+
 ## Example
 
 A kernel needs a particular tensor layout. The training script also requires synchronous scheduling and a single host. Hold the layout fixed while changing the schedule, then vary the layout with the same schedule. Inspect where each failure occurs. Keep layout constraints with the kernel and resource checks with the existing execution plan. Relax a restriction only after testing another path or establishing exactly where it is incompatible.

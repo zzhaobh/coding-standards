@@ -1,8 +1,9 @@
-"""Compare a Git commit and a working tree without checking out or executing either."""
+"""Review Python changes against Git, a snapshot, or measured behavior."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
@@ -12,12 +13,15 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from io import BytesIO
 from itertools import combinations
 from pathlib import Path
 
-from architecture import Graph, Policy, compare_graphs
+from architecture import Graph, Policy, compare_graphs, route
+from evidence import benchmark, coverage_delta, record_coverage, trace_summary
+from impact import duplicates, impact
 
 RULES = "E9,F,B006,B023,B904,C901,PLR0912,PLR0915"
 MEASURE = re.compile(r" \((\d+) > \d+\)$")
@@ -82,42 +86,45 @@ def snapshots(root: Path, revision: str, full: bool):
     return (before, old.keys()), (after, current)
 
 
-def run_ruff(sources: dict[str, bytes], limit: int):
-    if not sources:
-        return
+@contextmanager
+def python_tree(sources: dict[str, bytes]):
     with tempfile.TemporaryDirectory(prefix="engineering-review-") as temp:
         root = Path(temp).resolve()
         for name, content in sources.items():
             file = root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(content)
-        result = subprocess.run(
-            [
-                "ruff",
-                "check",
-                "--isolated",
-                "--no-cache",
-                "--no-fix",
-                "--ignore-noqa",
-                "--no-respect-gitignore",
-                "--target-version",
-                "py312",
-                "--output-format",
-                "json",
-                "--select",
-                RULES,
-                "--config",
-                f"lint.mccabe.max-complexity={limit}",
-                ".",
-            ],
-            cwd=root,
-            stdout=subprocess.PIPE,
-        )
-        if result.returncode not in (0, 1):
-            raise RuntimeError(f"Ruff exited with {result.returncode}")
-        for row in json.loads(result.stdout):
-            path = Path(row["filename"]).resolve().relative_to(root).as_posix()
-            yield path, row["location"]["row"], row["code"], row["message"]
+        yield root
+
+
+def run_ruff(root: Path, limit: int):
+    result = subprocess.run(
+        [
+            "ruff",
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--no-fix",
+            "--ignore-noqa",
+            "--no-respect-gitignore",
+            "--target-version",
+            "py312",
+            "--output-format",
+            "json",
+            "--select",
+            RULES,
+            "--config",
+            f"lint.mccabe.max-complexity={limit}",
+            ".",
+        ],
+        cwd=root,
+        stdout=subprocess.PIPE,
+    )
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"Ruff exited with {result.returncode}")
+    for row in json.loads(result.stdout):
+        path = Path(row["filename"]).resolve().relative_to(root).as_posix()
+        yield path, row["location"]["row"], row["code"], row["message"]
 
 
 @dataclass(frozen=True)
@@ -131,18 +138,28 @@ class Finding:
 
     def identity(self):
         label = MEASURE.sub("", self.message) if self.value else self.message
+        label = re.sub(r"\.py:\d+(?= → )", ".py", label)
         return self.path, self.rule, self.scope, label
 
 
-def inspect(snapshot, limit: int, policy: Policy):
+def inspect(snapshot, limit: int, policy: Policy, *, deep=False, queries=()):
     sources, paths = snapshot
     graph = Graph(sources, paths, policy)
     issues = []
-    for path, line, rule, message in [*graph.findings, *run_ruff(sources, limit)]:
+    extra = {}
+    findings = graph.findings
+    if sources or queries:
+        with python_tree(sources) as root:
+            findings.extend(run_ruff(root, limit))
+            if deep:
+                extra["duplicates"] = duplicates(root)
+            if queries:
+                extra["impact"] = asyncio.run(impact(root, queries))
+    for path, line, rule, message in findings:
         parents = (name for start, end, name in graph.functions[path] if start <= line <= end)
         match = MEASURE.search(message) if rule in ("C901", "PLR0912", "PLR0915") else None
         issues.append(Finding(path, line, rule, ".".join(parents), message, int(match[1]) if match else 0))
-    return graph, issues
+    return graph, issues, extra
 
 
 def compare_findings(before: list[Finding], after: list[Finding]) -> dict:
@@ -171,7 +188,7 @@ def worktree(root: Path):
 
 def capture(root, settings, policy):
     sources, hashes = worktree(root)
-    graph, issues = inspect((sources, sources.keys()), settings["threshold"], policy)
+    graph, issues, _ = inspect((sources, sources.keys()), settings["threshold"], policy)
     return {
         "settings": settings,
         "hashes": hashes,
@@ -202,7 +219,29 @@ def since_capture(root, saved, settings, policy, full):
     return old, prior, (current, sources.keys()), changed
 
 
-def cochanges(root, focus, count):
+def hotspots(totals, recent, prior, current):
+    def peaks(findings):
+        values = Counter()
+        for f in findings:
+            if f.rule == "C901":
+                values[f.path] = max(values[f.path], f.value)
+        return values
+
+    before, after = peaks(prior), peaks(current)
+    paths = sorted(totals.keys() & after.keys(), key=lambda p: (-after[p] * totals[p], p))
+    return [
+        {
+            "path": p,
+            "complexity": after[p],
+            "previous": before.get(p),
+            "recent": recent[p],
+            "older": totals[p] - recent[p],
+        }
+        for p in paths
+    ]
+
+
+def cochanges(root, focus, count, prior, current):
     """Find frequently co-edited Python paths. A large bulk change carries little signal."""
     log = git(
         root,
@@ -217,6 +256,7 @@ def cochanges(root, focus, count):
         "HEAD",
     )
     totals, pairs = Counter(), Counter()
+    edits = []
     included = 0
     for record in log.lstrip(b"\0").split(b"\0\0"):
         raw = record.partition(b"\0\n")[2].rstrip(b"\0")
@@ -225,10 +265,13 @@ def cochanges(root, focus, count):
             continue
         included += 1
         paths = sorted(os.fsdecode(p) for p in names if p.endswith(b".py"))
+        edits.append(paths)
         totals.update(paths)
         pairs.update((a, b) for a, b in combinations(paths, 2) if not focus or a in focus or b in focus)
+    recent = Counter(p for batch in edits[: (included + 1) // 2] for p in batch)
     return {
         "included": included,
+        "hotspots": hotspots(totals, recent, prior, current),
         "pairs": [
             {"paths": [a, b], "shared": n, "revisions": [totals[a], totals[b]]}
             for (a, b), n in pairs.most_common(20)
@@ -237,13 +280,12 @@ def cochanges(root, focus, count):
     }
 
 
-def review(args):
-    root = Path(os.fsdecode(git(args.root, "rev-parse", "--show-toplevel").rstrip(b"\n")))
+def review(root, args):
     version = subprocess.check_output(["ruff", "--version"], text=True).strip()
     config = args.policy.read_bytes() if args.policy else b""
     policy = Policy(**tomllib.loads(config.decode()))
     settings = {
-        "schema": 1,
+        "schema": 2,
         "ruff": version,
         "threshold": args.max_complexity,
         "rules": RULES,
@@ -252,6 +294,8 @@ def review(args):
     }
     if args.snapshot:
         return capture(root, settings, policy)
+    args.history = args.history or (300 if args.deep else 0)
+    args.full = bool(args.full or policy.boundary or args.route or args.impact or args.history)
     if args.since:
         revision = "snapshot"
         saved = json.loads(args.since.read_bytes())
@@ -264,11 +308,12 @@ def review(args):
         changed = sorted(
             p for p in before[0].keys() | after[0].keys() if before[0].get(p) != after[0].get(p)
         )
-        old, prior = inspect(before, args.max_complexity, policy)
-    new, current = inspect(after, args.max_complexity, policy)
+        old, prior, _ = inspect(before, args.max_complexity, policy)
+    new, current, detail = inspect(after, args.max_complexity, policy, deep=args.deep, queries=args.impact)
     delta = compare_findings(prior, current)
-    boundary_codes = {r["code"] for r in policy.boundary} | {"ARCH06"}
+    boundary_codes = {r["code"] for r in (*policy.boundary, *policy.pattern)} | {"ARCH06"}
     report = {
+        **detail,
         "base": revision,
         "ruff": version,
         "threshold": args.max_complexity,
@@ -282,9 +327,49 @@ def review(args):
         "boundaries": [asdict(f) for f in current if f.rule in boundary_codes],
     }
     if args.history:
-        report["history"] = cochanges(root, set(changed), args.history)
+        report["history"] = cochanges(root, set(changed), args.history, prior, current)
     if args.full:
         report["graph"] = compare_graphs(old, new, set(changed), policy)
+    if args.route:
+        report["graph"]["route"] = route(new, *args.route)
+    return report
+
+
+def review_candidates(report):
+    """Connect evidence by path, prioritizing edited code with more than one signal."""
+    focus = set(report["changed"])
+    paths = defaultdict(Counter)
+    for pair in report["duplicates"]["pairs"]:
+        for path in {span["name"] for span in pair["spans"]}:
+            paths[path]["clones"] += 1
+    for row in report["boundaries"]:
+        paths[row["path"]]["boundary_hits"] += 1
+    for item in report["graph"]["forwarders"]:
+        paths[item["path"]]["forwarders"] += 1
+    for item in report["history"]["hotspots"]:
+        paths[item["path"]]["peak_complexity"] = item["complexity"]
+        paths[item["path"]]["revisions"] = item["recent"] + item["older"]
+    candidates = [
+        {"path": p, "changed": p in focus, **signals}
+        for p, signals in paths.items()
+        if len(signals.keys() - {"revisions"}) >= 2
+    ]
+    return sorted(candidates, key=lambda x: (not x["changed"], -len(x), -x.get("revisions", 0), x["path"]))
+
+
+def run(args):
+    root = Path(os.fsdecode(git(args.root, "rev-parse", "--show-toplevel").rstrip(b"\n")))
+    if args.record_coverage:
+        return record_coverage(root, *args.record_coverage)
+    report = review(root, args)
+    if args.deep and "duplicates" in report:
+        report["candidates"] = review_candidates(report)
+    if args.coverage:
+        report["coverage"] = coverage_delta(root, *args.coverage)
+    if args.trace:
+        report["trace"] = trace_summary(root, args.trace)
+    if args.benchmark:
+        report["benchmark"] = benchmark(*args.benchmark, args.tolerance)
     return report
 
 
@@ -307,19 +392,62 @@ def summarize(report: dict):
         print("Highest cyclomatic complexity above the threshold")
         for issue in report["complexity"][:5]:
             print(f"{issue['path']}:{issue['line']} {issue['scope']} {issue['value']}")
+    for pick in report.get("candidates", [])[:5]:
+        print("Review", pick["path"], " ".join(f"{k}={v}" for k, v in pick.items() if k != "path"))
+    summarize_evidence(report)
+    summarize_measurements(report)
+    print("Use --json for all findings and paths.")
+
+
+def summarize_evidence(report):
     for name, values in report.get("graph", {}).items():
         if isinstance(values, dict):
             print(name, " ".join(f"{k}={v}→{values['after'][k]}" for k, v in values["before"].items()))
         else:
             print(name, len(values) if isinstance(values, list) else values)
-    for route in report.get("graph", {}).get("cycles_on_added_edges", []):
-        print("Cycle", " → ".join(route))
+    for cycle in report.get("graph", {}).get("cycles_on_added_edges", []):
+        print("Cycle", " → ".join(cycle))
+    if "route" in report.get("graph", {}):
+        print("Runtime import path", " → ".join(report["graph"]["route"]) or "absent")
     for pair in report.get("history", {}).get("pairs", [])[:5]:
         print("Co-changed", *pair["paths"], pair["shared"], pair["revisions"])
-    print("Use --json for the full delta. Runtime performance and test coverage remain separate checks.")
+    for hot in report.get("history", {}).get("hotspots", [])[:5]:
+        print(
+            "Hotspot",
+            hot["path"],
+            "complexity",
+            hot["complexity"],
+            "edits",
+            hot["older"],
+            "→",
+            hot["recent"],
+        )
+    if "duplicates" in report:
+        print("Duplicate candidates", report["duplicates"]["counts"])
+        for pair in report["duplicates"]["pairs"][:5]:
+            print(pair["kind"], *[f"{s['name']}:{s['start']}" for s in pair["spans"]])
+    for item in report.get("impact", []):
+        print("Impact", item["name"], len(item["callers"]), "callers", len(item["tests"]), "test files")
 
 
-def main() -> int:
+def summarize_measurements(report):
+    if "coverage" in report:
+        data = report["coverage"]
+        print("Coverage", data["counts"], "modules losing coverage", len(data["lost"]))
+    if "trace" in report:
+        trace = report["trace"]
+        print("Traced Python calls", trace["calls"], "edges", len(trace["edges"]))
+        for row in trace["functions"][:5]:
+            print(row["function"], row["calls"], "calls", round(row["inclusive_us"]), "μs inclusive")
+    for metric, change in report.get("benchmark", {}).items():
+        print(
+            metric,
+            f"{change['change_pct']:+.2f}%",
+            "regression" if change["regression"] else "within budget",
+        )
+
+
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--root", type=Path, default=Path.cwd(), help="Any directory in the target Git checkout"
@@ -332,6 +460,17 @@ def main() -> int:
     baseline.add_argument(
         "--since", type=Path, help="Compare against a pre-edit baseline, including dirty files"
     )
+    parser.add_argument(
+        "--route", nargs=2, metavar=("FROM", "TO"), help="Find a shortest runtime import path"
+    )
+    parser.add_argument("--deep", action="store_true", help="Review clones, graph and history together")
+    parser.add_argument(
+        "--impact",
+        action="append",
+        default=[],
+        metavar="FILE:LINE",
+        help="Find callers, callees, references and tests for a definition",
+    )
     parser.add_argument("--policy", type=Path, help="Project import boundaries (TOML)")
     parser.add_argument(
         "--history", type=int, default=0, metavar="N", help="Explore the last N non-merge commits"
@@ -340,17 +479,61 @@ def main() -> int:
     parser.add_argument(
         "--full", action="store_true", help="Include all Git-visible Python files and graph metrics"
     )
+    baseline.add_argument(
+        "--record-coverage",
+        nargs=argparse.REMAINDER,
+        help="Run a trusted Python test under coverage.py: DIR SCRIPT or DIR -m MODULE ... (last option)",
+    )
+    parser.add_argument(
+        "--coverage",
+        type=Path,
+        nargs=2,
+        metavar=("BEFORE", "AFTER"),
+        help="Compare captured line and branch hits",
+    )
+    parser.add_argument("--trace", type=Path, help="Summarize an existing VizTracer JSON file")
+    parser.add_argument(
+        "--benchmark",
+        type=Path,
+        nargs=2,
+        metavar=("BEFORE", "AFTER"),
+        help="Compare matched workload receipts",
+    )
+    parser.add_argument(
+        "--tolerance", type=float, default=1.0, help="Allowed benchmark regression in percent"
+    )
     parser.add_argument("--json", action="store_true", help="Print complete machine-readable deltas")
     args = parser.parse_args()
-    if args.history < 0 or (args.snapshot and (args.full or args.history)):
-        parser.error("choose a nonnegative --history and use --snapshot separately")
-    if args.max_complexity < 1:
-        parser.error("--max-complexity must be positive")
+    recording = args.record_coverage is not None
+    if recording and len(args.record_coverage) < 2:
+        parser.error("use --record-coverage DIR SCRIPT or DIR -m MODULE")
+    if (args.snapshot or recording) and any(
+        [
+            args.full,
+            args.history,
+            args.deep,
+            args.route,
+            args.impact,
+            args.coverage,
+            args.benchmark,
+            args.trace,
+            recording and args.policy,
+        ]
+    ):
+        parser.error("capture a snapshot or coverage separately from analysis")
+    if args.history < 0 or args.max_complexity < 1 or not 0 <= args.tolerance <= 100:
+        parser.error("invalid history window, complexity threshold, or tolerance")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
     try:
-        report = review(args)
+        report = run(args)
     except (
+        ImportError,
         OSError,
-        subprocess.CalledProcessError,
+        subprocess.SubprocessError,
         ValueError,
         SyntaxError,
         RuntimeError,
@@ -359,11 +542,21 @@ def main() -> int:
     ) as error:
         print(f"Review incomplete: {error}", file=sys.stderr)
         return 2
-    if args.json or args.snapshot:
+    if args.json or args.snapshot or args.record_coverage:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:
         summarize(report)
-    return int(not args.snapshot and bool(report["delta"]["new"] or report["delta"]["worse"]))
+    if args.snapshot or args.record_coverage:
+        return 0
+    regression = any(x["regression"] for x in report.get("benchmark", {}).values())
+    return int(
+        bool(
+            report["delta"]["new"]
+            or report["delta"]["worse"]
+            or report.get("coverage", {}).get("lost")
+            or regression
+        )
+    )
 
 
 if __name__ == "__main__":

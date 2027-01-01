@@ -14,12 +14,17 @@ Read the target revision's `AGENTS.md`, public interfaces, and acceptance requir
 3. Set `SKILLS` to the parent directory of both skills. Run the [shared reviewer](../engineering-review/SKILL.md) in the target repository.
 
 ```bash
-REVIEW="$SKILLS/engineering-review/scripts/review.py"
+SKILLS="${SKILLS:-${CODEX_HOME:-$HOME/.codex}/skills}"
+ENGINE="$(cd "$SKILLS/engineering-review" && pwd -P)"
+export PATH="$ENGINE/../../.venv/bin:$ENGINE/node_modules/.bin:$PATH"
+REVIEW="$ENGINE/scripts/review.py"
 POLICY="$SKILLS/titaninfra-architecture-review/boundaries.toml"
-python3.12 -B "$REVIEW" --policy "$POLICY" --base HEAD --full --history 300
+python3.12 -B "$REVIEW" --policy "$POLICY" --base HEAD --deep --json
 ```
 
 For a pull request, use the merge base with the target branch. With existing local edits, capture `--snapshot` before editing and use `--since FILE` in place of `--base HEAD` afterward. Pass the same policy both times. If the companion skill is unavailable, review the boundaries manually and identify which checks remain unverified.
+
+Use the first relevant candidate to follow one decision. Read a shortest `--route` between its source and consumer, then use `--impact FILE:LINE` on the definition. Match static callers to observed `--trace` edges if available. Separate direct imports from indirect paths through shared configuration packages. A path shows reachability. Confirm the imported value affects the decision before proposing a move.
 
 ## Locate the owner of each decision
 
@@ -38,5 +43,5 @@ Reuse model family definitions, existing operator bindings, plan outputs, and th
 
 - Inspect each [policy finding](boundaries.toml) in context. Distinguish a necessary data contract from a dependency on execution policy. Preserve genuinely shared operations.
 - Report production code, the acceptance directory, and the union of scripts, moved code, and affected callers. Explain which duplication each new internal edge removes or which invariant it protects. Check whether complexity migrated into a widely used module. Mark absent directories as inapplicable.
-- Use the [validation guide](references/acceptance.md) to select affected checks. Keep negative cases and record actual results. Report static checks, functional behavior, and training efficiency separately.
+- Use the [validation guide](references/acceptance.md) to select affected checks. Keep negative cases and record actual results. For a test migration pass the two captures to `--coverage`. For a hot path compare two untraced receipts with `--benchmark`. Keep missing evidence explicit. Report static checks, functional behavior, and training efficiency separately.
 - Name the files a developer would need to edit to add another compatible model, data source, or training strategy. Explain any remaining changes in unrelated layers.

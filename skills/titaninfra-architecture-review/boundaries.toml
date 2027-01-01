@@ -35,3 +35,12 @@ code = "ARCH05"
 source = "titaninfra.models.*"
 targets = ["titaninfra.engine", "titaninfra.trainer"]
 reason = "A model imports the training engine"
+
+# An intermediate helper can conceal the import but still leave policy branching in the kernel.
+[[pattern]]
+code = "ARCH07"
+source = "titaninfra.models.*.kernels"
+reason = "A kernel checks the training resource layout"
+pattern = "isinstance($VALUE, DisjointGPUConfig)"
+invalid = "isinstance(resources, DisjointGPUConfig)"
+valid = "isinstance(layout, TensorLayout)"

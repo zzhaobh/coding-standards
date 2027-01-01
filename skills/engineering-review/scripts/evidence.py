@@ -1,0 +1,185 @@
+"""Compare measured behavior independently of static findings."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+def source_hashes(root, source):
+    folder = (root / source).resolve()
+    if not folder.is_relative_to(root) or not folder.is_dir() or folder == root:
+        raise ValueError("Coverage needs a production subdirectory inside the checkout")
+    hashes = {}
+    for path in sorted(folder.rglob("*.py")):
+        if path.is_symlink():
+            raise ValueError(f"Ambiguous coverage source: {path}")
+        hashes[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not hashes:
+        raise ValueError("No Python sources in coverage scope")
+    return hashes
+
+
+def record_coverage(root, source, *command):
+    """Only this explicit mode runs target code. Bind each run to its production sources."""
+    import coverage
+
+    if not command:
+        raise ValueError("Supply a script or -m MODULE after the production directory")
+    hashes = source_hashes(root, source)
+    with tempfile.TemporaryDirectory() as directory:
+        env = dict(os.environ, COVERAGE_FILE=str(Path(directory) / "data"), COVERAGE_RCFILE=os.devnull)
+        tool = [sys.executable, "-B", "-m", "coverage"]
+        subprocess.run(
+            [*tool, "run", "--branch", "--source", source, *command],
+            cwd=root,
+            env=env,
+            stdout=sys.stderr,
+            check=True,
+        )
+        result = subprocess.check_output([*tool, "json", "-o", "-"], cwd=root, env=env)
+    report = json.loads(result)
+    if hashes != source_hashes(root, source) or not report["meta"]["branch_coverage"]:
+        raise ValueError("Sources changed during measurement or branches were not collected")
+    files = report["files"]
+    if not set(files) <= hashes.keys() or not any(x["executed_lines"] for x in files.values()):
+        raise ValueError("No matching production coverage")
+    return {
+        "version": coverage.__version__,
+        "source": source,
+        "hashes": hashes,
+        "hits": {
+            p: {"lines": v["executed_lines"], "branches": v["executed_branches"]} for p, v in files.items()
+        },
+    }
+
+
+def coverage_delta(root, before, after):
+    old, new = (json.loads(path.read_bytes()) for path in (before, after))
+    if any(old[k] != new[k] for k in ("version", "source", "hashes")) or old["hashes"] != source_hashes(
+        root, old["source"]
+    ):
+        raise ValueError(
+            "Compare coverage on identical production sources with the same coverage.py version"
+        )
+    lost, gained, counts = {}, {}, {}
+    for label in ("lines", "branches"):
+
+        def hits(data, kind=label):
+            return {
+                (p, tuple(n) if kind == "branches" else n)
+                for p, row in data["hits"].items()
+                for n in row[kind]
+            }
+
+        a, b = hits(old), hits(new)
+        if label == "lines" and (not a or not b):
+            raise ValueError("Empty coverage cannot establish behavior")
+        counts[label] = [len(a), len(b)]
+        for diff, store in ((a - b, lost), (b - a, gained)):
+            for path, item in sorted(diff):
+                store.setdefault(path, {"lines": [], "branches": []})[label].append(item)
+    return {"counts": counts, "lost": lost, "gained": gained}
+
+
+def trace_summary(root, path):
+    """Aggregate nested complete events per process and thread, discarding values and absolute paths."""
+    trace = json.loads(path.read_bytes())
+    if trace.get("metadata", {}).get("viztracer_overflow"):
+        raise ValueError("Trace buffer overflowed. Capture a smaller window")
+    events = defaultdict(list)
+    for row in trace["traceEvents"]:
+        if row["ph"] != "X":
+            continue
+        match = re.fullmatch(r"(.+) \((.+\.py):(\d+)\)", row["name"])
+        if not match:
+            continue
+        name, filename, line = match.groups()
+        source = (root / filename).resolve()
+        if source.is_relative_to(root):
+            label = f"{source.relative_to(root)}:{line} {name}"
+            events[row["pid"], row["tid"]].append((row["ts"], row["dur"], label))
+    if not events:
+        raise ValueError("No Python events from this checkout. Check the trace and absolute include path")
+    return nested_calls(events)
+
+
+def nested_calls(events):
+    calls, elapsed, edges = Counter(), Counter(), Counter()
+    for rows in events.values():
+        stack = []
+        for start, duration, label in sorted(rows, key=lambda item: (item[0], -item[1])):
+            end = start + duration
+            if not math.isfinite(end) or duration < 0:
+                raise ValueError("Invalid trace timing")
+            while stack and (start >= stack[-1][0] or end > stack[-1][0]):
+                stack.pop()
+            if stack:
+                edges[stack[-1][1], label] += 1
+            calls[label] += 1
+            elapsed[label] += duration
+            stack.append((end, label))
+    return {
+        "calls": calls.total(),
+        "functions": [
+            {"function": f, "calls": calls[f], "inclusive_us": d} for f, d in elapsed.most_common()
+        ],
+        "edges": [{"caller": a, "callee": b, "calls": n} for (a, b), n in edges.most_common()],
+    }
+
+
+def measured_work(data):
+    """Read committed work from a fixed-work benchmark or a wall-time utilization window."""
+    if data.get("traced"):
+        raise ValueError("A traced run cannot establish a throughput baseline")
+    seconds = data.get("seconds", data.get("wall_seconds"))
+    tokens = data.get("effective_actions", data.get("effective_loss_tokens"))
+    updates = data["effective_updates"]
+    gpu = data["allocated_gpu_seconds"]
+    memory = data["peak_allocated_mib"]
+    if any(
+        type(x) not in (float, int) or not math.isfinite(x) or x <= 0
+        for x in (seconds, tokens, updates, gpu, memory)
+    ):
+        raise ValueError("Expected finite positive work, time, GPU allocation, updates, and peak memory")
+    if type(tokens) is not int or type(updates) is not int:
+        raise ValueError("Token and update counts must be integers")
+    return {
+        "useful_tokens_per_second": tokens / seconds,
+        "gpu_seconds_per_update": gpu / updates,
+        "peak_allocated_mib": memory,
+    }
+
+
+def benchmark(before, after, tolerance):
+    old, new = (json.loads(p.read_bytes()) for p in (before, after))
+    workload = old["workload"]
+    required = {"model", "inputs", "topology", "precision", "compile", "window", "validation", "checkpoint"}
+    if not isinstance(workload, dict) or not required <= workload.keys() or workload != new["workload"]:
+        raise ValueError(
+            "Use the same model, inputs, topology, precision, compilation, window, and cadence"
+        )
+    if any(workload[key] in (None, "") for key in required) or ("effective_actions" in old) != (
+        "effective_actions" in new
+    ):
+        raise ValueError("Missing workload details or different token definitions")
+    old, new = measured_work(old), measured_work(new)
+    report = {}
+    for metric, value in old.items():
+        change = (new[metric] / value - 1) * 100
+        cost = -change if metric == "useful_tokens_per_second" else change
+        report[metric] = {
+            "before": value,
+            "after": new[metric],
+            "change_pct": change,
+            "regression": cost > tolerance + 1e-9,
+        }
+    return report

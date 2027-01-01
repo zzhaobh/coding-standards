@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict, deque
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
@@ -18,6 +18,12 @@ class Import:
     member: str
     line: int
     type_only: bool
+
+    @property
+    def symbol(self):
+        if self.member and not self.target.endswith("." + self.member):
+            return f"{self.target}.{self.member}"
+        return self.target
 
 
 def imports(path: str, tree: ast.Module, modules: dict[str, str]):
@@ -53,15 +59,24 @@ def imports(path: str, tree: ast.Module, modules: dict[str, str]):
                 yield Import(name, "", node.lineno, node in guarded)
 
 
-def valid_rule(rule):
-    return (
-        isinstance(rule, dict)
-        and set(rule) == {"code", "reason", "source", "targets"}
-        and all(isinstance(rule[k], str) and rule[k].strip() for k in ("code", "reason", "source"))
-        and isinstance(rule["targets"], list)
-        and bool(rule["targets"])
-        and all(isinstance(target, str) and target.strip() for target in rule["targets"])
-    )
+def validate_rule(rule, codes, fields):
+    keys = {"code", "reason", "source"} | fields
+    if (
+        not isinstance(rule, dict)
+        or set(rule) != keys
+        or any(not isinstance(rule[k], str) or not rule[k].strip() for k in keys - {"targets"})
+    ):
+        raise ValueError(f"Invalid policy rule: {rule}")
+    if rule["code"] in codes:
+        raise ValueError(f"Repeated policy code: {rule['code']}")
+    codes.add(rule["code"])
+
+
+def structural_matches(content, pattern):
+    from ast_grep_py import SgRoot
+
+    root = SgRoot(content, "python").root()
+    return [match.range().start.line + 1 for match in root.find_all(pattern=pattern)]
 
 
 @dataclass(frozen=True)
@@ -71,6 +86,7 @@ class Policy:
     scripts: str = ""
     private_packages: tuple[str, ...] = ()
     boundary: tuple[dict, ...] = ()
+    pattern: tuple[dict, ...] = ()
 
     def __post_init__(self):
         for folder in (self.production, self.acceptance, self.scripts):
@@ -80,26 +96,31 @@ class Policy:
             raise ValueError("private_packages must be a list")
         codes = {"ARCH06"}
         for rule in self.boundary:
-            if not valid_rule(rule) or rule["code"] in codes:
-                raise ValueError(f"invalid or repeated boundary rule: {rule}")
-            codes.add(rule["code"])
+            validate_rule(rule, codes, {"targets"})
+            targets = rule["targets"]
+            if (
+                not isinstance(targets, list)
+                or not targets
+                or any(not isinstance(t, str) or not t.strip() for t in targets)
+            ):
+                raise ValueError(f"Invalid targets: {targets}")
+        for rule in self.pattern:
+            validate_rule(rule, codes, {"pattern", "valid", "invalid"})
+            for label in ("invalid", "valid"):
+                ast.parse(rule[label])
+                if bool(structural_matches(rule[label], rule["pattern"])) != (label == "invalid"):
+                    raise ValueError(f"{rule['code']} failed its {label} example")
 
-    def violations(self, path: str, ref: Import, source_root: str):
-        source = module(path.removeprefix(source_root))
-        if source == ref.target:
-            return
-        if not ref.type_only:
-            symbol = ref.target
-            if ref.member and not ref.target.endswith("." + ref.member):
-                symbol += "." + ref.member
-            for rule in self.boundary:
-                if fnmatchcase(source, rule["source"]) and any(
-                    symbol == name or symbol.startswith(name + ".") for name in rule["targets"]
-                ):
-                    yield path, ref.line, rule["code"], f"{rule['reason']} → {symbol}"
-        if ref.member.startswith("_") and not ref.member.startswith("__"):
-            if self.crosses_boundary(source, ref.target):
-                yield path, ref.line, "ARCH06", f"Cross-module private import {ref.target} → {ref.member}"
+    def findings(self, graph, sources):
+        for rule in self.pattern:
+            for path, source in graph.names.items():
+                if fnmatchcase(source, rule["source"]):
+                    for line in structural_matches(sources[path].decode("utf-8-sig"), rule["pattern"]):
+                        yield path, line, rule["code"], rule["reason"]
+        for rule in self.boundary:
+            callers = {p for p, name in graph.names.items() if fnmatchcase(name, rule["source"])}
+            if callers:
+                yield from graph.forbidden_imports(callers, rule)
 
     def crosses_boundary(self, source, target):
         scripts = self.scripts.replace("/", ".")
@@ -113,61 +134,123 @@ class Policy:
         return False
 
 
+def import_index(edges):
+    """Use paths as node IDs so snapshots need no importable packages or target execution."""
+    from grimp import ImportGraph
+
+    index = ImportGraph()
+    for a, b in sorted(edges):
+        index.add_import(importer=a, imported=b)
+    return index
+
+
+def forwarded_call(node):
+    """Only suggest exact argument forwarding. Decorated or transformed calls need context."""
+    if not isinstance(node, ast.FunctionDef) or node.decorator_list or len(node.body) != 1:
+        return None
+    stmt = node.body[0]
+    if not isinstance(stmt, ast.Return) or not isinstance(stmt.value, ast.Call):
+        return None
+    args, call = node.args, stmt.value
+    if args.kwonlyargs or args.kwarg or args.vararg or args.defaults or call.keywords:
+        return None
+    names = [x.arg for x in args.posonlyargs + args.args]
+    if names and names == [ast.unparse(x) for x in call.args]:
+        return ast.unparse(call.func)
+    return None
+
+
 class Graph:
     def __init__(self, sources: dict[str, bytes], paths: set[str], policy: Policy):
         self.lines = {p: len(content.splitlines()) for p, content in sources.items()}
-        self.cli = set()
-        self.edges = set()
-        self.typing = set()
-        self.findings = []
-        self.functions = {}
+        self.cli, self.edges, self.typing = set(), set(), set()
+        self.findings, self.forwarders = [], []
+        self.functions, self.names, self.locations = {}, {}, {}
+        self.symbols = defaultdict(list)
         source_root = "" if "src/__init__.py" in paths else "src/"
         modules = {module(p): p for p in sorted(paths)}
         for p in sorted(paths):
-            if p.startswith(source_root):
-                modules.setdefault(module(p.removeprefix(source_root)), p)
+            modules.setdefault(module(p.removeprefix(source_root)), p)
         for path, content in sources.items():
             tree = ast.parse(content, filename=path)
-            self.functions[path] = [
-                (n.lineno, n.end_lineno, n.name)
-                for n in ast.walk(tree)
-                if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            ]
-            if any(
-                isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'" for n in tree.body
-            ):
-                self.cli.add(path)
-            local = path.removeprefix(source_root)
-            for ref in imports(local, tree, modules):
-                destination = modules.get(ref.target)
-                if destination is None and path in self.cli:
-                    folder = local.rpartition("/")[0].replace("/", ".")
-                    destination = modules.get(f"{folder}.{ref.target}")
-                if destination and path != destination:
-                    (self.typing if ref.type_only else self.edges).add((path, destination))
-                self.findings.extend(policy.violations(path, ref, source_root))
+            self.names[path] = module(path.removeprefix(source_root))
+            self.describe(path, tree)
+            for ref in imports(path.removeprefix(source_root), tree, modules):
+                self.add_import(path, ref, modules, policy)
         self.typing -= self.edges
         self.edges |= self.typing
+        self.findings.extend(policy.findings(self, sources))
+
+    def describe(self, path, tree):
+        self.functions[path] = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions[path].append((node.lineno, node.end_lineno, node.name))
+                if target := forwarded_call(node):
+                    self.forwarders.append(
+                        {"path": path, "line": node.lineno, "name": node.name, "target": target}
+                    )
+        if any(
+            isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'" for n in tree.body
+        ):
+            self.cli.add(path)
+
+    def add_import(self, path, ref, modules, policy):
+        source = self.names[path]
+        destination = modules.get(ref.target)
+        if destination is None and path in self.cli:
+            folder = source.rpartition(".")[0]
+            destination = modules.get(f"{folder}.{ref.target}")
+        if destination and path != destination:
+            edge = (path, destination)
+            (self.typing if ref.type_only else self.edges).add(edge)
+            if not ref.type_only:
+                self.locations.setdefault(edge, ref.line)
+        if source == ref.target:
+            return
+        if not ref.type_only and policy.boundary:
+            self.symbols[ref.symbol].append((path, ref.line))
+        if (
+            ref.member.startswith("_")
+            and not ref.member.startswith("__")
+            and policy.crosses_boundary(source, ref.target)
+        ):
+            self.findings.append(
+                (path, ref.line, "ARCH06", f"Cross-module private import {ref.target} → {ref.member}")
+            )
+
+    def forbidden_imports(self, callers, rule):
+        # A terminal represents a specific imported symbol, even if it has no source file.
+        index = import_index(self.edges - self.typing)
+        for prefix in rule["targets"]:
+            terminals = {}
+            for symbol, sites in self.symbols.items():
+                if symbol != prefix and not symbol.startswith(prefix + "."):
+                    continue
+                for path, line in sites:
+                    terminals.setdefault(path, (line, symbol))
+                    if path in callers:
+                        yield path, line, rule["code"], f"{rule['reason']} → {symbol}"
+            if not terminals:
+                continue
+            sink = "target:" + prefix
+            for terminal in terminals:
+                index.add_import(importer=terminal, imported=sink)
+            for path in sorted((callers - terminals.keys()) & index.find_downstream_modules(sink)):
+                chain = index.find_shortest_chain(path, sink)
+                line, symbol = terminals[chain[-2]]
+                steps = " → ".join([*chain[1:-2], f"{chain[-2]}:{line}", symbol])
+                yield path, self.locations[chain[:2]], rule["code"], f"{rule['reason']} via {steps}"
+            index.remove_module(sink)
 
 
-def reachability(edges: set[tuple[str, str]], nodes: set[str]) -> dict:
-    """Count ordered distinct pairs and size of the largest mutually reachable group."""
-    children = defaultdict(set)
-    for source, target in edges:
-        children[source].add(target)
-    reachable = {}
-    for source in nodes:
-        seen = set()
-        pending = [source]
-        while pending:
-            node = pending.pop()
-            if node not in seen:
-                seen.add(node)
-                pending.extend(children[node] - seen)
-        reachable[source] = seen - {source}
+def reachability(edges, nodes):
+    index = import_index(edges)
+    reachable = {p: index.find_upstream_modules(p) for p in index.modules}
     pairs = sum(map(len, reachable.values()))
     largest = max(
-        (sum(p in reachable[q] for q in targets) + 1 for p, targets in reachable.items()), default=0
+        (sum(p in reachable[q] for q in targets) + 1 for p, targets in reachable.items()),
+        default=int(bool(nodes)),
     )
     return {"reachable": pairs, "indirect_only": pairs - len(edges), "largest_scc": largest}
 
@@ -193,25 +276,12 @@ def metrics(graph: Graph, scope: set[str], scripts: str, *, exclude_types: bool 
     }
 
 
-def cycle_examples(edges, added, limit=5):
-    """Give concrete return paths for added edges, including function-local imports."""
-    children = defaultdict(list)
-    for a, b in sorted(edges):
-        children[a].append(b)
+def cycle_examples(index, added):
     cycles = []
-    for a, b in added:
-        paths = deque([[a, b]])
-        seen = {b}
-        while paths:
-            chain = paths.popleft()
-            if chain[-1] == a:
-                cycles.append(chain)
-                break
-            for nxt in children[chain[-1]]:
-                if nxt not in seen:
-                    paths.append([*chain, nxt])
-                    seen.add(nxt)
-        if len(cycles) == limit:
+    for a, b in sorted(added):
+        if chain := index.find_shortest_chain(b, a):
+            cycles.append([a, *chain])
+        if len(cycles) == 5:
             break
     return cycles
 
@@ -240,7 +310,24 @@ def compare_graphs(old: Graph, new: Graph, changed: set[str], policy: Policy) ->
     for label, edges in (("added", new.edges - old.edges), ("removed", old.edges - new.edges)):
         report[label] = sorted((a, b) for a, b in edges if a in affected or b in affected)
         report[label + "_internal"] = sum(a in affected and b in affected for a, b in edges)
-    report["cycles_on_added_edges"] = cycle_examples(
-        new.edges - new.typing, sorted((new.edges - new.typing) - (old.edges - old.typing))
+    runtime = new.edges - new.typing
+    index = import_index(runtime)
+    report["cycles_on_added_edges"] = cycle_examples(index, runtime - (old.edges - old.typing))
+    report["cycle_breakers"] = (
+        sorted(index.nominate_cycle_breakers(*sorted(index.modules))) if runtime else []
     )
+    inbound = Counter(b for _, b in runtime)
+    report["forwarders"] = [{**item, "importers": inbound[item["path"]]} for item in new.forwarders]
     return report
+
+
+def route(graph, source, target):
+    for path in (source, target):
+        if path not in graph.lines:
+            raise ValueError(f"Unknown Python path: {path}")
+    index = import_index(graph.edges - graph.typing)
+    if source == target:
+        return [source]
+    if not {source, target} <= index.modules:
+        return []
+    return list(index.find_shortest_chain(source, target) or ())

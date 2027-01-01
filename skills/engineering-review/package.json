@@ -1,0 +1,8 @@
+{
+  "name": "engineering-review-tools",
+  "private": true,
+  "dependencies": {
+    "basedpyright": "1.40.3",
+    "jscpd": "5.5.0"
+  }
+}

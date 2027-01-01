@@ -3,53 +3,45 @@
 [![Check skills](https://github.com/zzhaobh/coding-standards/actions/workflows/review.yml/badge.svg)](https://github.com/zzhaobh/coding-standards/actions/workflows/review.yml)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-Review Python changes for growing complexity, dependency cycles, and misplaced responsibilities.
-Two agent skills share a local command-line tool that compares your working tree with a Git commit or a snapshot taken before editing.
+Two agent skills and one local CLI for Python code review and [TitanInfra](https://github.com/zzhaobh/titaninfra) development. Find the callers that a change affects, trace hidden dependencies, and verify that a refactor preserves behavior.
 
-| Skill | When to use it |
-| --- | --- |
-| [`$engineering-review`](skills/engineering-review/SKILL.md) | Review a Python change, trace a new dependency, or decide whether two implementations should share code. |
-| [`$titaninfra-architecture-review`](skills/titaninfra-architecture-review/SKILL.md) | Follow a training recipe through data loading, model construction, execution, and recovery. Check correctness and useful throughput. |
+- [`$engineering-review`](skills/engineering-review/SKILL.md) works on Python Git repositories. Start with a diff, inspect a candidate, then verify it through its callers.
+- [`$titaninfra-architecture-review`](skills/titaninfra-architecture-review/SKILL.md) applies [training-specific rules](skills/titaninfra-architecture-review/boundaries.toml) and follows a recipe through data loading, model construction, execution, and recovery.
 
-You can use the CLI on its own. The [TitanInfra policy](skills/titaninfra-architecture-review/boundaries.toml) is optional. Other projects can [define their own import rules](skills/engineering-review/references/evidence.md#write-a-project-policy) without changing the analyzer.
+## What you can check
 
-## Quick start
+| Question | CLI | Implementation and evidence |
+| --- | --- | --- |
+| Did a function get harder to maintain? | `--base HEAD` | [Ruff](skills/engineering-review/scripts/review.py) compares complexity, branches, statements, and other diagnostics by lexical scope. |
+| Did a helper hide a forbidden dependency? | `--policy FILE`, `--route A.py B.py` | [Grimp and Python AST](skills/engineering-review/scripts/architecture.py) follow indirect imports, including local imports, and report the shortest path. |
+| Where are the cycles and thin wrappers? | `--full` | Inspect strongly connected components, candidate edges to break cycles, and functions that simply forward their arguments. |
+| Which implementations might be duplicates? | `--deep` | [jscpd](skills/engineering-review/scripts/impact.py) locates exact, renamed, and similar code. The review combines clone spans, forwarding functions, policy findings, and history by file. |
+| Who depends on a symbol? | `--impact FILE:LINE` | [basedpyright](skills/engineering-review/scripts/impact.py) finds callers, callees, references, and test files in one language server session. |
+| Which complex files change most often? | `--history 300` | Compare recent and older edit counts, co-changes, and above-threshold complexity on both revisions. |
+| Can a recurring mistake become a rule? | `--policy FILE` | [ast-grep](skills/engineering-review/references/evidence.md#structural-rules) checks structural patterns and verifies a failing and a passing example before scanning. |
+| Did a test migration lose behavior? | `--record-coverage`, `--coverage OLD NEW` | [coverage.py](skills/engineering-review/scripts/evidence.py) compares executed lines and branch pairs on identical production sources. |
+| What actually ran? | `--trace TRACE.json` | [VizTracer](skills/engineering-review/scripts/evidence.py) provides observed call counts, nested paths by thread, and inclusive durations. |
+| Did training get more expensive? | `--benchmark OLD NEW` | [Matched workload checks](skills/titaninfra-architecture-review/references/acceptance.md#compare-training-receipts) compare useful tokens/s, GPU-seconds per update, and peak memory. |
 
-You need Git, Python 3.12 or later, and `ruff` on your `PATH`. The examples use `python3.12`. Substitute your Python executable if needed. CI runs Ruff 0.16.7.
+## Install
+
+Use Git, Python 3.12 or later, and Node.js 22 or later with npm. The shell examples work on macOS and Linux. Only Git, Python, and Ruff are needed for a basic diff.
 
 ```bash
 git clone https://github.com/zzhaobh/coding-standards.git
 cd coding-standards
+python3.12 -m venv .venv
+. .venv/bin/activate
 export SKILLS="$PWD/skills"
 export REVIEW="$SKILLS/engineering-review/scripts/review.py"
 export POLICY="$SKILLS/titaninfra-architecture-review/boundaries.toml"
-
-# If Ruff is missing, install it in your active virtual environment.
-# python3.12 -m pip install ruff==0.16.7
-
-# Inspect the skills repository itself.
-python3.12 -B "$REVIEW" --full
+python -m pip install -r "$SKILLS/engineering-review/requirements.txt"
+npm install --prefix "$SKILLS/engineering-review" --ignore-scripts --no-package-lock --no-audit --no-fund
+export PATH="$SKILLS/engineering-review/node_modules/.bin:$PATH"
+python -B "$REVIEW" --deep
 ```
 
-In the same shell, change to the Git repository you want to review. Run the check that fits your change.
-
-```bash
-# Compare staged, unstaged, deleted, and new Python files with HEAD.
-python3.12 -B "$REVIEW" --base HEAD
-
-# Inspect a branch, including moved code, cycles, and files that often change together.
-base="$(git merge-base HEAD origin/main)"
-python3.12 -B "$REVIEW" --base "$base" --full --history 300 --json
-
-# Apply the TitanInfra rules to a working tree.
-python3.12 -B "$REVIEW" --base HEAD --policy "$POLICY" --full
-```
-
-The analyzer reads Git objects and local files. It runs Ruff on temporary copies without importing the target project, installing hooks, changing source files, or uploading code.
-
-## Install the skills
-
-For Codex on macOS or Linux, run this after the quick start. Existing entries are left in place.
+To install both skills for Codex, run the following in the same shell. The links preserve existing entries. Keep the clone in place. Other agents can use the directories containing `SKILL.md` directly.
 
 ```bash
 dest="${CODEX_HOME:-$HOME/.codex}/skills"
@@ -61,46 +53,46 @@ for name in engineering-review titaninfra-architecture-review; do
 done
 ```
 
-Keep the clone in place while using these links. Review changes before updating it. Other agents that support `SKILL.md` can use the same directories. Install `engineering-review` alone for general Python work, or keep both directories together for TitanInfra.
+In a new shell, activate the environment and restore the exports above. For coverage runs, use a Python environment that also has your target project's test dependencies.
 
-Try one of these prompts in your target repository.
+## Review a change
 
-> $engineering-review Trace the new import cycle in this branch. Which decision could move back to its caller?
+Switch to your target checkout. For a branch review, replace `origin/main` with the intended target. Omit `--policy` for general Python work or [write a project policy](skills/engineering-review/references/evidence.md#write-a-project-policy).
 
-> $titaninfra-architecture-review Check whether this model change requires edits to the training engine. Show how to test another compatible model.
+```bash
+python -B "$REVIEW" --base HEAD
+base="$(git merge-base HEAD origin/main)"
+python -B "$REVIEW" --base "$base" --deep --policy "$POLICY" --json
+```
 
-## Review a working tree with existing edits
-
-Take a snapshot **before** you start. This keeps unrelated work already in the checkout out of the change report.
+For an existing dirty checkout, take a snapshot **before** editing. Snapshots include file paths, hashes, edges, and diagnostics. Keep them local. Concurrent edits count toward the same comparison. Start a new baseline when the policy, snapshot schema, threshold, or Ruff version changes.
 
 ```bash
 before="$(mktemp)"
-python3.12 -B "$REVIEW" --snapshot > "$before"
-# Make your changes, then compare the same checkout.
-python3.12 -B "$REVIEW" --since "$before" --full
+python -B "$REVIEW" --policy "$POLICY" --snapshot > "$before"
+# Edit the target project, then compare against the snapshot.
+python -B "$REVIEW" --policy "$POLICY" --since "$before" --deep
 rm -f -- "$before"
 ```
 
-Use the same Ruff version, complexity threshold, and policy for both commands. If you use `--policy "$POLICY"`, pass it to both. Take a fresh snapshot before starting work after a policy update, even if only the diagnostic wording changed. Snapshots include paths, hashes, dependency edges, and diagnostics. Keep them local. Concurrent edits made after the snapshot appear in the same report.
+For example, suppose a model kernel imports a helper that imports `GRPOConfig`. The policy can report `kernels.py → helper.py → titaninfra.config.GRPOConfig` even if the kernel did not change. Ask the agent to trace the configuration to the worker, vary scheduling with layout held fixed, and check whether the kernel needs the scheduling decision.
 
-## Read the report
+> $engineering-review Find the callers behind the top duplicate candidate. What would each caller need to know if we removed the helper?
 
-| Exit code | Meaning |
+> $titaninfra-architecture-review Trace this change through a second compatible model. Check independent failure cases, coverage, and matched training receipts.
+
+## Interpret the result
+
+| Exit | Meaning |
 | --- | --- |
-| `0` | No new or worsened findings, or the snapshot was created successfully. |
-| `1` | At least one finding is new or has worsened. Inspect the affected caller. |
-| `2` | The review could not finish. Check the arguments, baseline, source files, and tool output. |
+| `0` | No new or worsened rule findings, lost coverage, or measured regressions above tolerance. Capture commands also return zero on success. |
+| `1` | Inspect a new or worsened finding, a lost line or branch, or a benchmark regression. |
+| `2` | Incomplete check. Inspect the tool error, inputs, or mismatched baselines. |
 
-By default, Ruff reports cyclomatic complexity above 10. Adjust this with `--max-complexity`. A function that drops from 15 to 12 counts as an improvement even though it remains above the threshold. Graph size, cycle examples, and Git history provide context and do not change the exit code.
+Clone pairs, indirect paths, and frequent edits need human review. A static pass does not certify runtime performance. Static checks use temporary copies of Python files and do not execute the target code. Only `--record-coverage` explicitly runs a supplied test command. Use it only with trusted code.
 
-Suppose a model kernel starts importing `GRPOConfig` and its complexity rises from 12 to 16. The TitanInfra policy flags the import. To find out whether the kernel needs that dependency, vary the schedule while keeping tensor layout fixed, then vary the layout with the same schedule. If only layout matters, keep that constraint in the kernel and let the existing training plan own scheduling. Repeat the original success and failure cases on a second compatible model.
+See the [report reference](skills/engineering-review/references/evidence.md), [TitanInfra validation guide](skills/titaninfra-architecture-review/references/acceptance.md), and [executable regression tests](tests/test_review.py).
 
-See the [report reference](skills/engineering-review/references/evidence.md) for metric definitions and limitations. Use the [TitanInfra validation guide](skills/titaninfra-architecture-review/references/acceptance.md) for coverage and performance checks. A clean static report alone cannot establish either.
+## Contributing and license
 
-## Contributing
-
-Start with a reproducible failure and a similar case that should pass. The [contribution guide](CONTRIBUTING.md) covers local tests, project policies, and how to adapt ideas from other tools. Tests use temporary Git repositories and synthetic Python files. No GPU or private training code is required.
-
-## License
-
-This project's original code and skill instructions are available under the [BSD 3-Clause License](LICENSE). See [design sources](SOURCES.md) and [acknowledgments](NOTICE) for upstream credits and licenses.
+The [contribution guide](CONTRIBUTING.md) describes the checks and synthetic fixtures. Original code and skill instructions are licensed under [BSD-3-Clause](LICENSE). See [design sources](SOURCES.md) and [acknowledgments](NOTICE) for upstream credits.

@@ -9,23 +9,24 @@ A useful check catches a specific failure and explains what a developer can do a
 | A Python review decision that applies across projects | [Engineering Review](skills/engineering-review/SKILL.md) |
 | A reproducible change in diagnostics or baseline comparison | [CLI](skills/engineering-review/scripts/review.py) |
 | Import resolution, graph metrics, or boundary matching | [Architecture analysis](skills/engineering-review/scripts/architecture.py) |
+| Clone spans and symbol references | [Impact analysis](skills/engineering-review/scripts/impact.py) |
+| Coverage, traces, and measurements | [Measured behavior](skills/engineering-review/scripts/evidence.py) |
 | A TitanInfra import constraint | [Boundary rules](skills/titaninfra-architecture-review/boundaries.toml) |
 | A training behavior that needs runtime evidence | [TitanInfra validation guide](skills/titaninfra-architecture-review/references/acceptance.md) |
 
-Prefer the smallest extension to the existing workflow. Keep project-specific names and policy decisions out of the shared analyzer. When adapting an idea from another project, record the version, source, license, and the failure it helps prevent in [SOURCES.md](SOURCES.md). Preserve applicable notices.
+Prefer the smallest extension to the existing workflow. Keep project-specific names and policy decisions out of the shared analyzer. Pair structural patterns with valid and invalid examples in the same policy file. When adapting an idea from another project, record the version, source, license, and the failure it helps prevent in [SOURCES.md](SOURCES.md). Preserve applicable notices.
 
 ## Run the checks
 
-Use Git and Python 3.12 or later. From the repository root, create a local environment and run the same checks as CI.
+Follow the [installation guide](README.md#install) first. From the repository root, activate that environment and run the same checks as CI.
 
 ```bash
-python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install ruff==0.16.7
+export PATH="$PWD/skills/engineering-review/node_modules/.bin:$PATH"
 ruff format --check .
 ruff check .
 python -B -m unittest discover -s tests -v
-python -B skills/engineering-review/scripts/review.py --base HEAD --full
+python -B skills/engineering-review/scripts/review.py --base HEAD --deep
 ```
 
 The last command reviews local edits. For a committed branch, use `--base "$(git merge-base HEAD origin/main)"`. Tests invoke the CLI against disposable repositories. Keep fixtures synthetic and deterministic. No GPU, model weights, network service, or TitanInfra checkout is needed to run the tests.

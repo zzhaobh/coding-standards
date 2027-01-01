@@ -130,7 +130,9 @@ class ReviewTest(unittest.TestCase):
         )
         self.assertFalse(self.review()["boundaries"])
         found = self.review("--policy", POLICY, expected=1)["boundaries"]
-        self.assertEqual(sorted(x["rule"] for x in found), [f"ARCH0{i}" for i in range(1, 7)])
+        direct = [x["rule"] for x in found if " via " not in x["message"]]
+        self.assertEqual(sorted(direct), [f"ARCH0{i}" for i in range(1, 7)])
+        self.assertEqual([x["rule"] for x in found if " via " in x["message"]], ["ARCH01"])
 
     def test_cycles_including_lazy_imports_but_separating_types(self):
         self.write(
@@ -203,6 +205,150 @@ class ReviewTest(unittest.TestCase):
         self.write("store/model.py", "from db import save\nsave()\n")
         report = self.review("--policy", policy, expected=1)
         self.assertEqual(report["boundaries"][0]["rule"], "STORE01")
+
+    def test_unchanged_importer_cannot_hide_policy_behind_a_facade(self):
+        src = "titaninfra/models/example/kernels.py"
+        via = "titaninfra/bridge.py"
+        self.write(src, "from titaninfra.bridge import mode as mode\n")
+        self.write(via, "mode = 'train'\n")
+        self.commit()
+        snap = self.write("old.json", json.dumps(self.review("--policy", POLICY, "--snapshot")))
+        self.write(via, "from titaninfra.config import GRPOConfig\nmode = GRPOConfig\n")
+        for base in (["--base", "HEAD"], ["--since", snap]):
+            result = self.review("--policy", POLICY, *base, expected=1)
+            violation = result["delta"]["new"][0]
+            self.assertEqual((violation["path"], violation["rule"]), (src, "ARCH03"))
+            self.assertIn("titaninfra/bridge.py", violation["message"])
+            self.assertIn("titaninfra.config.GRPOConfig", violation["message"])
+        self.write(
+            via,
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from titaninfra.config import GRPOConfig\n    mode = GRPOConfig\n",
+        )
+        self.assertFalse(self.review("--policy", POLICY)["boundaries"])
+
+    def test_routes_cycle_breakers_and_deletion_candidates(self):
+        self.write("a.py", "from b import act\ndef passthrough(x):\n    return act(x)\n")
+        self.write("b.py", "from c import act as act\n")
+        self.write("c.py", "import b as b\ndef act(x):\n    return abs(x + 1)\n")
+        graph = self.review("--route", "a.py", "c.py")["graph"]
+        self.assertEqual(graph["route"], ["a.py", "b.py", "c.py"])
+        self.assertEqual(len(graph["cycle_breakers"]), 1)
+        self.assertEqual([v["name"] for v in graph["forwarders"]], ["passthrough"])
+        self.review("--route", "a.py", "missing.py", expected=2)
+
+    def test_structural_rule_checks_both_examples(self):
+        text = """[[pattern]]
+code="BRANCH"
+source="domain.*"
+reason="Use resolved policy"
+pattern="isinstance($X, Strategy)"
+invalid="isinstance(x, Strategy)"
+valid="isinstance(x, Layout)"
+"""
+        rules = self.write("patterns.toml", text)
+        self.write("domain/a.py", "class Strategy: pass\ndef accepts(x): return isinstance(x, Strategy)\n")
+        result = self.review("--policy", rules, expected=1)
+        self.assertEqual(result["delta"]["new"][0]["rule"], "BRANCH")
+        self.write("patterns.toml", text.replace("x, Layout", "x, Strategy"))
+        self.review("--policy", rules, expected=2)
+
+    def test_symbol_impact_follows_import_aliases_and_tests(self):
+        self.write("logic.py", "def compute(x): return x + 1\n")
+        self.write("driver.py", "from logic import compute as step\ndef run(): return step(3)\n")
+        self.write(
+            "tests/test_logic.py", "from logic import compute\ndef test_small(): assert compute(1) == 2\n"
+        )
+        self.write("other.py", "def compute(x): return x\ndef unrelated(): return compute(1)\n")
+        result = self.review("--impact", "logic.py:1")["impact"][0]
+        self.assertEqual(result["name"], "compute")
+        self.assertEqual({x["name"] for x in result["callers"]}, {"run", "test_small"})
+        self.assertIn("tests/test_logic.py", result["tests"])
+
+    def test_deep_review_connects_clones_and_hotspots_without_source_text(self):
+        self.write("a.py", decisions(16))
+        self.commit()
+        self.write("a.py", decisions(17))
+        self.write("copy.py", decisions(17).replace("decide", "choose").replace("x", "item"))
+        result = self.review("--deep", expected=1)
+        self.assertTrue(result["duplicates"]["pairs"])
+        self.assertEqual(result["candidates"][0]["path"], "a.py")
+        self.assertNotIn("return 15", json.dumps(result["duplicates"]))
+        hot = result["history"]["hotspots"][0]
+        self.assertEqual((hot["path"], hot["complexity"], hot["previous"]), ("a.py", 18, 17))
+        self.assertEqual(hot["recent"] + hot["older"], 2)
+
+    def test_coverage_compares_lines_and_branches_only_on_identical_source(self):
+        source = "def calc(x):\n    if x:\n        return 1\n    return 0\n"
+        self.write("pkg/__init__.py", source)
+        self.write("exercise.py", "from pkg import calc\ncalc(0)\ncalc(1)\n")
+        before = self.review("--record-coverage", "pkg", "exercise.py")
+        old = self.write("before.json", json.dumps(before))
+        self.assertFalse(self.review("--coverage", old, old)["coverage"]["lost"])
+        self.write("exercise.py", "from pkg import calc\ncalc(1)\n")
+        after = self.review("--record-coverage", "pkg", "exercise.py")
+        new = self.write("after.json", json.dumps(after))
+        diff = self.review("--coverage", old, new, expected=1)["coverage"]
+        self.assertEqual(diff["lost"]["pkg/__init__.py"]["lines"], [4])
+        self.assertEqual(diff["lost"]["pkg/__init__.py"]["branches"], [[2, 4]])
+        self.write("pkg/__init__.py", "\n" + source)
+        self.review("--coverage", old, new, expected=2)
+        self.write("exercise.py", "raise RuntimeError('bad input')\n")
+        self.review("--record-coverage", "pkg", "exercise.py", expected=2)
+
+    def test_trace_keeps_threads_separate_and_rejects_overflow(self):
+        def event(name, thread, start, duration):
+            return {
+                "name": f"{name} ({self.root}/a.py:1)",
+                "pid": 1,
+                "tid": thread,
+                "ts": start,
+                "dur": duration,
+                "ph": "X",
+            }
+
+        trace = {"traceEvents": [event("child", 1, 2, 2), event("other", 2, 1, 3), event("start", 1, 0, 5)]}
+        path = self.write("trace.json", json.dumps(trace))
+        result = self.review("--trace", path)["trace"]
+        self.assertEqual(result["calls"], 3)
+        self.assertEqual(len(result["edges"]), 1)
+        self.assertIn("child", result["edges"][0]["callee"])
+        trace["metadata"] = {"viztracer_overflow": True}
+        self.write("trace.json", json.dumps(trace))
+        self.review("--trace", path, expected=2)
+
+    def test_benchmark_rejects_unmatched_work_and_measures_update_cost(self):
+        workload = dict(
+            model="tiny",
+            inputs="shard-A",
+            topology="2x1",
+            precision="bf16",
+            compile=False,
+            window="warm",
+            validation=10,
+            checkpoint=20,
+        )
+        run = dict(
+            workload=workload,
+            effective_actions=500,
+            seconds=10,
+            effective_updates=4,
+            allocated_gpu_seconds=20,
+            peak_allocated_mib=500,
+        )
+        a = self.write("a.json", json.dumps(run))
+        b = self.write("b.json", json.dumps(dict(run, seconds=12, allocated_gpu_seconds=24)))
+        metrics = self.review("--benchmark", a, b, expected=1)["benchmark"]
+        self.assertEqual(metrics["gpu_seconds_per_update"]["after"], 6)
+        self.assertEqual(metrics["useful_tokens_per_second"]["before"], 50)
+        for change in [
+            dict(workload=dict(workload, inputs="shard-B")),
+            dict(effective_updates=0),
+            dict(seconds=float("nan")),
+            dict(peak_allocated_mib=-1),
+            dict(traced=True),
+        ]:
+            self.write("b.json", json.dumps(dict(run, **change)))
+            self.review("--benchmark", a, b, expected=2)
 
     def test_invalid_inputs_do_not_yield_a_pass(self):
         self.review("--base", "unknown-reference", expected=2)
