@@ -1,17 +1,34 @@
 # Review report reference
 
+## Language and tool coverage
+
+The agent follows the target project's contribution guide, CI checks, and public interfaces. Use the CLI where it can answer a specific question.
+
+| Scope | Evidence | Requirements |
+| --- | --- | --- |
+| Supported source files | Git changes, snapshots and co-changes | Git and Python 3.12+. Python files in scope also use Ruff. |
+| Duplicate candidates | Exact and renamed spans, and structurally similar functions where the language supports them | `--deep` uses the local jscpd binary on temporary source copies. Check `duplicates.files` for the number scanned. |
+| Reports from any language | Changes in linter findings and severity | Two [local SARIF reports](#compare-linter-reports) from the same toolchain |
+| Any workload | Throughput, latency, resource costs, or other numeric metrics | Two [matching measurement files](#compare-performance) |
+| Python files | Complexity, import paths, forwarding functions, cycles, and structural rules | Ruff, Python AST, Grimp for the graph and ast-grep for structural rules |
+| Python definitions and execution | Symbol references, test coverage, recorded function calls | basedpyright, coverage.py and VizTracer as needed |
+
+[Source discovery](../scripts/review.py) includes `py`, `js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`, `vue`, `svelte`, `astro`, `go`, `rs`, `java`, `kt`, `kts`, `scala`, `cs`, `swift`, `c`, `h`, `cc`, `cpp`, `cxx`, `hpp`, `rb`, `php`, `lua`, `sql`, `sh`, `bash`, `dart`, `ex`, `exs` and `clj`. Check other files, generated code, manifests and configuration with `git diff` and the repository's tools. SARIF findings can refer to any local source path.
+
+`files` and `lines` count all supported sources in scope. `python_files` reports the subset with native Python analysis. The import graph covers only this subset and is omitted in a project without Python. For a web client and service, check the shared request schema and run both native test suites. A Python import graph cannot establish compatibility across an HTTP boundary.
+
 ## Choose a baseline
 
 | Option | Scope |
 | --- | --- |
-| `--base REF` | Compare a Git commit with the final working tree. Includes staged, unstaged, deleted, and untracked non-ignored Python files. The index is not reviewed separately. |
+| `--base REF` | Compare a Git commit with the final working tree. Includes staged, unstaged, deleted, and untracked non-ignored source files. The index is not reviewed separately. |
 | `--snapshot` | Write a local JSON baseline with file hashes, paths, symbols, findings, and dependency edges. Treat it as private because diagnostics can reveal source details. |
 | `--since FILE` | Compare against a snapshot from the same checkout. The stored schema, rule selection, policy hash, Ruff version, and complexity limit must match. All edits in the interval count, regardless of author. |
-| `--full` | Analyze all Git-visible Python files and compare graph metrics. This also reports existing findings in unchanged files. |
-| `--history N` | Inspect the last N non-merge commits from HEAD. Skip commits with more than 30 changed paths. Report up to 20 Python file pairs edited together at least twice, with the individual counts. |
+| `--full` | Count all Git-visible supported source files and compare Python graph metrics. This also reports existing findings in unchanged files. |
+| `--history N` | Inspect the last N non-merge commits from HEAD. Skip commits with more than 30 changed paths. Report up to 20 source file pairs edited together at least twice, with the individual counts. |
 | `--json` | Return the complete report, including the full diagnostic delta. The terminal summary shows selected findings. |
 
-By default the analyzer reviews changed Python paths only. A policy with import boundaries, `--route`, `--impact`, `--history`, or `--deep` requires the full tree. This includes unchanged callers when a helper changes. `--deep` selects 300 historical commits unless a nonzero window is supplied. It skips symlinked files and does not descend into Git submodules. History uses the paths recorded at the time of each commit. It does not follow renames. If files changed, each reported pair includes at least one changed path. Otherwise the search covers the entire repository.
+By default the analyzer reviews changed source paths only. A Python policy, a directory override, `--route`, `--impact`, `--history`, or `--deep` requires the full tree. This includes unchanged callers when a helper changes. `--deep` selects 300 historical commits unless a nonzero window is supplied. It skips symlinked files and does not descend into Git submodules. History uses the paths recorded at the time of each commit. It does not follow renames. If files changed, each reported pair includes at least one changed path. Otherwise the search covers the entire repository.
 
 ## Understand findings
 
@@ -26,7 +43,19 @@ The analyzer matches findings by file, rule, lexical scope, and message, pairing
 | 15 to 12 | `improved` | `0` |
 | 12 to 9 | `removed` | `0` |
 
-A rename or move can appear as removal and addition. Inspect the new location before counting a fix. Graph growth and historical co-changes do not affect the exit code. Exit `2` indicates an incomplete review. Schema 2 snapshots must be taken with the updated CLI. Refresh snapshots whenever the policy changes.
+A rename or move can appear as removal and addition. Inspect the new location before counting a fix. Graph growth and historical co-changes do not affect the exit code. Exit `2` indicates an incomplete review. The current snapshot schema is 3. Take a new snapshot when upgrading from a Python-only snapshot or changing the policy or directory options.
+
+## Compare linter reports
+
+Export two self-contained [SARIF 2.1.0](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support) reports with the same tool versions, rules, inputs and scope on the two revisions. Use the project's existing linter or CI artifacts. Keep the reports local because diagnostic messages can include source text.
+
+```bash
+python -B "$REVIEW" --sarif before.sarif after.sarif --json
+```
+
+This imports the reports as data. It never starts the producer or follows remote references. The CLI compares the tool names and available versions, rejects failed invocations, and uses the first physical location of each failing result. Use paths relative to the checkout root, or local file URIs resolving inside that checkout. Export with an explicit `ruleId`, `message.text`, file URI and positive `region.startLine`. Normalize other source roots before comparison. External property files and location-free findings require a different export.
+
+The tool name qualifies the rule ID. Repeated findings match by path, rule and message. Values 1, 2 and 3 represent note, warning and error. A higher level counts as a regression. Accepted suppressions and level `none` are omitted. The report's `sarif` section identifies the imported runs. Their findings are included in `delta` alongside any built-in checks. Compare like with like. An imported report can repeat a check already run locally.
 
 ## Read the dependency graph
 
@@ -45,7 +74,7 @@ Static resolution has limits. Inspect re-exports, multiple source roots, platfor
 
 ## Write a project policy
 
-Pass a TOML file with `--policy FILE`. Use repository-relative directory paths ending in `/`. Each rule needs a unique code, a reason, a source glob over dotted module names, and one or more target prefixes. A prefix matches a package, module, or explicitly imported symbol and its descendants.
+Maintain the policy in the repository that owns the code. Pass a TOML file with `--policy FILE`. The optional `--acceptance-dir DIR` and `--scripts-dir DIR` override the corresponding directory settings for another checkout layout. Keep them identical on snapshot and comparison runs. Use repository-relative directory paths ending in `/`. Each rule needs a unique code, a reason, a source glob over dotted module names, and one or more target prefixes. A prefix matches a package, module, or explicitly imported symbol and its descendants.
 
 ```toml
 production = "store/"
@@ -85,7 +114,7 @@ python -B "$REVIEW" --impact src/store/service.py:42 --json
 ```
 
 - `candidates` groups files with multiple signals. Changed files come first. Match clone spans to the recorded symbol and check callers before deciding to merge.
-- `duplicates` reports the files analyzed by jscpd and pairs of source spans. Its Python scan uses 60 tokens, six lines, identifier normalization, up to two gap lines, and structural similarity for eligible functions. Some files are too small or excluded by the detector. No source fragments are copied into the final report.
+- `duplicates` reports the files analyzed by jscpd and pairs of source spans. The scan uses 60 tokens, six lines, identifier normalization, up to two gap lines, and structural similarity for eligible functions. Some files are too small or excluded by the detector. No source fragments are copied into the final report.
 - `graph.forwarders` lists undecorated functions returning a single call with unchanged positional arguments and the file's runtime importer count. Check whether the name expresses a useful domain contract. `graph.cycle_breakers` contains Grimp's proposed edges for the runtime graph. These edges may not be safe or minimal to remove.
 - `history.hotspots` ranks files by edits times the highest reported C901 complexity. The newer half of eligible commits supplies `recent`, the rest supply `older`. A missing `previous` means no prior above-threshold value for that path.
 - `impact` uses a definition line, including the `def` or `class` keyword. Repeat the flag for multiple queries in one basedpyright session. The temporary workspace contains the Git-visible Python files. Generated code, custom source paths, dependencies, and dynamic dispatch may affect resolution. Test references are candidates for a run. Verify them on the project environment.
@@ -113,6 +142,26 @@ python -B "$REVIEW" --trace "$trace" --json
 ```
 
 Keep captures local and remove them after use. The trace itself may contain sensitive data.
+
+## Compare performance
+
+Define the workload and metric names in the target project. Use descriptive units in the names. Preserve raw measurements and normalize each untraced run into a local JSON file. One direction group is sufficient. For example, the following result describes a search service.
+
+```json
+{
+  "workload": {"endpoint": "/search", "fixture": "index-v2", "clients": 8, "window": "60s warm"},
+  "higher_is_better": {"requests_per_second": 500},
+  "lower_is_better": {"p95_ms": 20, "rss_mib": 100}
+}
+```
+
+```bash
+python -B "$REVIEW" --benchmark before.json after.json --tolerance 1 --json
+```
+
+The workload is a nonempty object and must match exactly. Include input identity, concurrency, environment and measurement window as appropriate. Keep the revision under test outside it. Both files need the same unique metric names, units and directions. A metric requires a positive baseline and a finite, nonnegative new value. Traced runs, changed directions and mismatched workloads return exit 2. Convert older project-specific measurements in their owning repository before comparing them.
+
+The report includes both values, percentage change, direction, and a regression flag. The default tolerance is 1 percent. A drop from 500 to 490 requests/s triggers a review. An increase from 100 to 101 MiB falls within tolerance. Run a functional check as well. A faster service returning incomplete results still fails its contract.
 
 ## Follow up on a finding
 

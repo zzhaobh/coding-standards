@@ -1,4 +1,4 @@
-"""Run the installed entry point against disposable repositories containing synthetic Python."""
+"""Run the installed entry point against disposable repositories containing synthetic projects."""
 
 import json
 import os
@@ -10,7 +10,6 @@ from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[1] / "skills"
 TOOL = SKILLS / "engineering-review/scripts/review.py"
-POLICY = SKILLS / "titaninfra-architecture-review/boundaries.toml"
 
 
 def decisions(count):
@@ -24,6 +23,7 @@ class ReviewTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
         self.git("init", "-q")
+        self.policy = Path(__file__).with_name("store.toml")
         self.write("a.py", decisions(4))
         self.write("obsolete.py", "value = 2\n")
         self.commit()
@@ -109,39 +109,35 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(len(report["delta"]["new"]), 1)
         self.assertEqual(report["graph"]["repository"]["before"]["files"], 3)
         self.review("--since", saved, "--max-complexity", "8", expected=2)
-        self.review("--since", saved, "--policy", POLICY, expected=2)
+        self.review("--since", saved, "--policy", self.policy, expected=2)
 
     def test_literal_dynamic_import_and_project_boundaries(self):
         self.write(
-            "titaninfra/data/source.py",
-            "import importlib\ndef load():\n    return importlib.import_module('titaninfra.rl.vision')\n",
+            "store/data/source.py",
+            "import importlib\ndef load():\n    return importlib.import_module('store.web.api')\n",
         )
         self.write(
-            "titaninfra/models/model_x/kernels.py",
-            "from titaninfra.config import GRPOConfig as Alg\ncfg = Alg()\n",
+            "store/plugins/alpha/pricing.py",
+            "from store.config import TaxPolicy as Alg\ncfg = Alg()\n",
         )
-        self.write("titaninfra/engine/step.py", "from internal.scripts.train import run\nrun()\n")
-        self.write("titaninfra/checkpointing/save.py", "from ..engine.step import save\nsave()\n")
-        self.write(
-            "titaninfra/models/model_y/weights.py", "from titaninfra.trainer import execute\nexecute()\n"
-        )
-        self.write(
-            "titaninfra/models/model_y/routing.py", "from ..model_x.utils import _prepare as run\nrun()\n"
-        )
+        self.write("store/engine/step.py", "from checks.run import run\nrun()\n")
+        self.write("store/storage/save.py", "from ..engine.step import save\nsave()\n")
+        self.write("store/plugins/beta/billing.py", "from store.server import execute\nexecute()\n")
+        self.write("store/plugins/beta/routing.py", "from ..alpha.utils import _prepare as run\nrun()\n")
         self.assertFalse(self.review()["boundaries"])
-        found = self.review("--policy", POLICY, expected=1)["boundaries"]
+        found = self.review("--policy", self.policy, expected=1)["boundaries"]
         direct = [x["rule"] for x in found if " via " not in x["message"]]
-        self.assertEqual(sorted(direct), [f"ARCH0{i}" for i in range(1, 7)])
-        self.assertEqual([x["rule"] for x in found if " via " in x["message"]], ["ARCH01"])
+        self.assertEqual(sorted(direct), ["APP01", "APP02", "APP03", "APP04", "APP05", "ARCH06"])
+        self.assertEqual([x["rule"] for x in found if " via " in x["message"]], ["APP01"])
 
     def test_cycles_including_lazy_imports_but_separating_types(self):
         self.write(
-            "titaninfra/a.py",
+            "store/a.py",
             "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import c as c\n\ndef start():\n    from . import b\n    return b\n",
         )
-        self.write("titaninfra/b.py", "from . import a as a\n")
-        self.write("titaninfra/c.py", "from . import b as b\n")
-        graph = self.review("--full", "--policy", POLICY)["graph"]
+        self.write("store/b.py", "from . import a as a\n")
+        self.write("store/c.py", "from . import b as b\n")
+        graph = self.review("--full", "--policy", self.policy)["graph"]
         self.assertEqual(graph["production"]["after"]["largest_scc"], 3)
         self.assertEqual(graph["excluding_types"]["after"]["largest_scc"], 2)
         self.assertEqual(graph["production"]["after"]["reachable"], 6)
@@ -166,18 +162,31 @@ class ReviewTest(unittest.TestCase):
         )
 
     def test_moved_support_code_counted_once(self):
-        folder = "internal/scripts/gpu_tests/rl/"
+        folder = "checks/scenarios/"
         old = self.write(folder + "support.py", "v = 7\n")
         self.write(folder + "demo.py", "from .support import v\nprint(v)\n")
-        self.write("tests/test_demo.py", "from internal.scripts.gpu_tests.rl import demo as demo\n")
+        self.write("tests/test_demo.py", "from checks.scenarios import demo as demo\n")
         self.commit()
         old.rename(old.parent.parent / "support.py")
         self.write(folder + "demo.py", "from ..support import v\nprint(v)\n")
-        graph = self.review("--full", "--policy", POLICY)["graph"]
+        graph = self.review("--full", "--policy", self.policy)["graph"]
         self.assertEqual(graph["acceptance"]["after"]["files"], 1)
         self.assertEqual(graph["combined"]["before"]["lines"], graph["combined"]["after"]["lines"])
         self.assertEqual(graph["combined"]["after"]["files"], 3)
         self.assertEqual((graph["added_internal"], graph["removed_internal"]), (1, 1))
+
+    def test_folder_overrides_are_normalized_and_bound_to_snapshots(self):
+        self.write("qa/cases/start.py", "from qa.shared import _name as name\nprint(name)\n")
+        opts = ("--policy", self.policy, "--acceptance-dir", "qa/cases", "--scripts-dir", "qa")
+        self.assertEqual(self.review("--policy", self.policy)["graph"]["acceptance"]["after"]["files"], 0)
+        report = self.review(*opts, expected=1)
+        self.assertEqual(report["graph"]["acceptance"]["after"]["files"], 1)
+        self.assertEqual(report["boundaries"][0]["rule"], "ARCH06")
+        snap = self.write("state.json", json.dumps(self.review(*opts, "--snapshot")))
+        self.review("--since", snap, *opts[:-1], "qa/")
+        self.review("--since", snap, *opts[:-1], "other/", expected=2)
+        for folder in ("/etc", "../qa", ".", ""):
+            self.review("--scripts-dir", folder, expected=2)
 
     def test_history_filters_mass_changes_and_retains_denominators(self):
         self.write("a.py", "n = 0\n")
@@ -207,24 +216,24 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["boundaries"][0]["rule"], "STORE01")
 
     def test_unchanged_importer_cannot_hide_policy_behind_a_facade(self):
-        src = "titaninfra/models/example/kernels.py"
-        via = "titaninfra/bridge.py"
-        self.write(src, "from titaninfra.bridge import mode as mode\n")
-        self.write(via, "mode = 'train'\n")
+        src = "store/plugins/example/pricing.py"
+        via = "store/bridge.py"
+        self.write(src, "from store.bridge import mode as mode\n")
+        self.write(via, "mode = 'flat'\n")
         self.commit()
-        snap = self.write("old.json", json.dumps(self.review("--policy", POLICY, "--snapshot")))
-        self.write(via, "from titaninfra.config import GRPOConfig\nmode = GRPOConfig\n")
+        snap = self.write("old.json", json.dumps(self.review("--policy", self.policy, "--snapshot")))
+        self.write(via, "from store.config import TaxPolicy\nmode = TaxPolicy\n")
         for base in (["--base", "HEAD"], ["--since", snap]):
-            result = self.review("--policy", POLICY, *base, expected=1)
+            result = self.review("--policy", self.policy, *base, expected=1)
             violation = result["delta"]["new"][0]
-            self.assertEqual((violation["path"], violation["rule"]), (src, "ARCH03"))
-            self.assertIn("titaninfra/bridge.py", violation["message"])
-            self.assertIn("titaninfra.config.GRPOConfig", violation["message"])
+            self.assertEqual((violation["path"], violation["rule"]), (src, "APP03"))
+            self.assertIn("store/bridge.py", violation["message"])
+            self.assertIn("store.config.TaxPolicy", violation["message"])
         self.write(
             via,
-            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from titaninfra.config import GRPOConfig\n    mode = GRPOConfig\n",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from store.config import TaxPolicy\n    mode = TaxPolicy\n",
         )
-        self.assertFalse(self.review("--policy", POLICY)["boundaries"])
+        self.assertFalse(self.review("--policy", self.policy)["boundaries"])
 
     def test_routes_cycle_breakers_and_deletion_candidates(self):
         self.write("a.py", "from b import act\ndef passthrough(x):\n    return act(x)\n")
@@ -277,6 +286,42 @@ valid="isinstance(x, Layout)"
         self.assertEqual((hot["path"], hot["complexity"], hot["previous"]), ("a.py", 18, 17))
         self.assertEqual(hot["recent"] + hot["older"], 2)
 
+    def test_mixed_sources_keep_python_analysis_separate(self):
+        self.write("web/search.ts", "export const search = (text: string) => text;\n")
+        self.write("api/search.go", "package api\n")
+        self.write("a.py", "import obsolete as obsolete\n")
+        report = self.review("--full")
+        self.assertEqual(report["changed"], ["a.py", "api/search.go", "web/search.ts"])
+        self.assertEqual(report["files"], [2, 4])
+        self.assertEqual(report["python_files"], [2, 2])
+        self.assertEqual(report["graph"]["repository"]["after"]["files"], 2)
+        self.assertEqual(report["graph"]["combined"]["after"]["files"], 1)
+        self.assertEqual(report["graph"]["added"], [["a.py", "obsolete.py"]])
+        self.review("--route", "a.py", "api/search.go", expected=2)
+
+    def test_typescript_clones_history_and_snapshots_without_python_sources(self):
+        self.git("rm", "-q", "a.py", "obsolete.py")
+        code = (
+            "export function sum(x: number) {\n"
+            + "".join(f"  x += {i} * x;\n" for i in range(20))
+            + "  return x;\n}\n"
+        )
+        for version in (1, 2):
+            self.write("app.ts", code + f"// v{version}\n")
+            self.write("util.ts", code + f"// v{version}\n")
+            self.commit()
+        snap = self.write("snapshot.json", json.dumps(self.review("--snapshot")))
+        self.write("app.ts", code)
+        for opts in (("--base", "HEAD"), ("--since", snap)):
+            report = self.review("--deep", *opts)
+            self.assertEqual(report["changed"], ["app.ts"])
+            self.assertEqual(report["python_files"], [0, 0])
+            self.assertNotIn("graph", report)
+            self.assertEqual(report["history"]["pairs"][0]["paths"], ["app.ts", "util.ts"])
+            self.assertTrue(report["duplicates"]["pairs"])
+            self.assertNotIn("export function", json.dumps(report))
+        self.review("--policy", self.policy, expected=2)
+
     def test_coverage_compares_lines_and_branches_only_on_identical_source(self):
         source = "def calc(x):\n    if x:\n        return 1\n    return 0\n"
         self.write("pkg/__init__.py", source)
@@ -316,39 +361,86 @@ valid="isinstance(x, Layout)"
         self.write("trace.json", json.dumps(trace))
         self.review("--trace", path, expected=2)
 
-    def test_benchmark_rejects_unmatched_work_and_measures_update_cost(self):
-        workload = dict(
-            model="tiny",
-            inputs="shard-A",
-            topology="2x1",
-            precision="bf16",
-            compile=False,
-            window="warm",
-            validation=10,
-            checkpoint=20,
+    def test_sarif_compares_existing_tools_and_rejects_incomplete_runs(self):
+        self.write("web/app file.ts", "const foo = 1;\n")
+        loc = {"artifactLocation": {"uri": "web/app%20file.ts"}, "region": {"startLine": 8}}
+        result = {
+            "locations": [{"physicalLocation": loc}],
+            "ruleId": "unused",
+            "message": {"text": "Unused foo"},
+        }
+        driver = {"name": "web-lint", "version": "1"}
+        run = {"tool": {"driver": driver}, "results": [result]}
+        doc = {"version": "2.1.0", "runs": [run]}
+        old = self.write("before.sarif", json.dumps(doc))
+
+        def compare(expected):
+            current = self.write("after.sarif", json.dumps(doc))
+            return self.review("--sarif", old, current, expected=expected)
+
+        loc["region"]["startLine"] = 9
+        self.assertFalse(compare(0)["delta"]["new"])
+        result["level"] = "error"
+        issue = compare(1)["delta"]["worse"][0]
+        self.assertEqual(
+            (issue["path"], issue["rule"], issue["previous"], issue["value"]),
+            ("web/app file.ts", "web-lint/unused", 2, 3),
         )
+        run["results"].append(dict(result, level="note"))
+        self.assertEqual(len(compare(1)["delta"]["new"]), 1)
+        driver["version"] = "2"
+        compare(2)
+        driver["version"] = "1"
+        run["invocations"] = [{"executionSuccessful": False}]
+        compare(2)
+        run.pop("invocations")
+        for uri in ("../outside.ts", "https://example.invalid/main.ts", "file:///etc/passwd"):
+            loc["artifactLocation"]["uri"] = uri
+            compare(2)
+
+    def test_benchmark_uses_each_projects_metrics_and_direction(self):
         run = dict(
-            workload=workload,
-            effective_actions=500,
-            seconds=10,
-            effective_updates=4,
-            allocated_gpu_seconds=20,
-            peak_allocated_mib=500,
+            workload=dict(endpoint="/search", clients=8, fixture="small"),
+            higher_is_better={"requests_per_second": 500},
+            lower_is_better={"p95_ms": 20, "rss_mib": 100},
         )
         a = self.write("a.json", json.dumps(run))
-        b = self.write("b.json", json.dumps(dict(run, seconds=12, allocated_gpu_seconds=24)))
+        b = self.write(
+            "b.json",
+            json.dumps(
+                dict(
+                    run,
+                    higher_is_better={"requests_per_second": 490},
+                    lower_is_better={"p95_ms": 17, "rss_mib": 101},
+                )
+            ),
+        )
         metrics = self.review("--benchmark", a, b, expected=1)["benchmark"]
-        self.assertEqual(metrics["gpu_seconds_per_update"]["after"], 6)
-        self.assertEqual(metrics["useful_tokens_per_second"]["before"], 50)
+        self.assertTrue(metrics["requests_per_second"]["regression"])
+        self.assertFalse(metrics["p95_ms"]["regression"])
+        self.assertFalse(metrics["rss_mib"]["regression"])
+        self.review("--benchmark", a, b, "--tolerance", "2")
+        self.write("b.json", json.dumps(dict(run, lower_is_better={"p95_ms": 24, "rss_mib": 100})))
+        self.assertTrue(self.review("--benchmark", a, b, expected=1)["benchmark"]["p95_ms"]["regression"])
+
+    def test_benchmark_rejects_incomparable_runs(self):
+        run = dict(workload={"input": "demo"}, lower_is_better={"duration_ms": 40})
+        a = self.write("a.json", json.dumps(run))
         for change in [
-            dict(workload=dict(workload, inputs="shard-B")),
-            dict(effective_updates=0),
-            dict(seconds=float("nan")),
-            dict(peak_allocated_mib=-1),
+            dict(workload={"input": "other"}),
+            dict(workload={}),
             dict(traced=True),
+            dict(lower_is_better={}),
+            dict(lower_is_better={"seconds": 1}),
+            dict(higher_is_better={"duration_ms": 30}),
+            dict(lower_is_better={}, higher_is_better={"duration_ms": 30}),
+            *(dict(lower_is_better={"duration_ms": v}) for v in (float("nan"), -1, False, "1")),
         ]:
-            self.write("b.json", json.dumps(dict(run, **change)))
+            b = self.write("b.json", json.dumps(dict(run, **change)))
             self.review("--benchmark", a, b, expected=2)
+        b = self.write("b.json", json.dumps(dict(run, lower_is_better={"duration_ms": 0})))
+        self.review("--benchmark", a, b)
+        self.review("--benchmark", b, a, expected=2)
 
     def test_invalid_inputs_do_not_yield_a_pass(self):
         self.review("--base", "unknown-reference", expected=2)

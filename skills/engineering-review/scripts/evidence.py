@@ -136,49 +136,47 @@ def nested_calls(events):
     }
 
 
-def measured_work(data):
-    """Read committed work from a fixed-work benchmark or a wall-time utilization window."""
-    if data.get("traced"):
-        raise ValueError("A traced run cannot establish a throughput baseline")
-    seconds = data.get("seconds", data.get("wall_seconds"))
-    tokens = data.get("effective_actions", data.get("effective_loss_tokens"))
-    updates = data["effective_updates"]
-    gpu = data["allocated_gpu_seconds"]
-    memory = data["peak_allocated_mib"]
-    if any(
-        type(x) not in (float, int) or not math.isfinite(x) or x <= 0
-        for x in (seconds, tokens, updates, gpu, memory)
-    ):
-        raise ValueError("Expected finite positive work, time, GPU allocation, updates, and peak memory")
-    if type(tokens) is not int or type(updates) is not int:
-        raise ValueError("Token and update counts must be integers")
-    return {
-        "useful_tokens_per_second": tokens / seconds,
-        "gpu_seconds_per_update": gpu / updates,
-        "peak_allocated_mib": memory,
-    }
+def measurements(receipt):
+    """Each metric declares its direction. Projects choose the units and measurement procedure."""
+    if not isinstance(receipt, dict) or receipt.get("traced", False) is not False:
+        raise ValueError("Expected an untraced benchmark result")
+    workload = receipt.get("workload")
+    if not isinstance(workload, dict) or not workload or any(v in (None, "") for v in workload.values()):
+        raise ValueError("Describe the workload with a nonempty object")
+    metrics = {}
+    for group in ("higher_is_better", "lower_is_better"):
+        values = receipt.get(group, {})
+        if not isinstance(values, dict):
+            raise ValueError(f"Expected a mapping of metric names to values in {group}")
+        for name, value in values.items():
+            if not name.strip() or name in metrics:
+                raise ValueError(f"Empty or repeated metric name: {name!r}")
+            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"Expected a finite, nonnegative measurement for {name}")
+            metrics[name] = (group, value)
+    if not metrics:
+        raise ValueError("Supply metrics under higher_is_better or lower_is_better")
+    return json.dumps(workload, sort_keys=True, allow_nan=False), metrics
 
 
 def benchmark(before, after, tolerance):
-    old, new = (json.loads(p.read_bytes()) for p in (before, after))
-    workload = old["workload"]
-    required = {"model", "inputs", "topology", "precision", "compile", "window", "validation", "checkpoint"}
-    if not isinstance(workload, dict) or not required <= workload.keys() or workload != new["workload"]:
-        raise ValueError(
-            "Use the same model, inputs, topology, precision, compilation, window, and cadence"
-        )
-    if any(workload[key] in (None, "") for key in required) or ("effective_actions" in old) != (
-        "effective_actions" in new
-    ):
-        raise ValueError("Missing workload details or different token definitions")
-    old, new = measured_work(old), measured_work(new)
+    old_work, old = measurements(json.loads(before.read_bytes()))
+    new_work, new = measurements(json.loads(after.read_bytes()))
+    if old_work != new_work or old.keys() != new.keys():
+        raise ValueError("Use identical workload descriptors and metric names")
     report = {}
-    for metric, value in old.items():
-        change = (new[metric] / value - 1) * 100
-        cost = -change if metric == "useful_tokens_per_second" else change
+    for metric, (direction, value) in old.items():
+        new_direction, current = new[metric]
+        if direction != new_direction or value == 0:
+            raise ValueError(f"Use the same direction and a positive baseline for {metric}")
+        change = (current / value - 1) * 100
+        if not math.isfinite(change):
+            raise ValueError(f"Unrepresentable percentage change for {metric}")
+        cost = -change if direction == "higher_is_better" else change
         report[metric] = {
             "before": value,
-            "after": new[metric],
+            "after": current,
+            "direction": direction,
             "change_pct": change,
             "regression": cost > tolerance + 1e-9,
         }

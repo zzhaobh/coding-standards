@@ -1,4 +1,0 @@
-interface:
-  display_name: "TitanInfra Architecture Review"
-  short_description: "Check TitanInfra boundaries, correctness, and throughput"
-  default_prompt: "Use $titaninfra-architecture-review to trace this change from a training recipe to the worker and identify the smallest checks for correctness and throughput."

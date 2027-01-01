@@ -1,4 +1,4 @@
-"""Review Python changes against Git, a snapshot, or measured behavior."""
+"""Review source changes against Git, a snapshot, or measured behavior."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,19 @@ from dataclasses import asdict, dataclass
 from io import BytesIO
 from itertools import combinations
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from architecture import Graph, Policy, compare_graphs, route
 from evidence import benchmark, coverage_delta, record_coverage, trace_summary
 from impact import duplicates, impact
 
+SOURCE_SUFFIXES = tuple(
+    "." + ext
+    for ext in (
+        "py js jsx mjs cjs ts tsx mts cts vue svelte astro go rs java kt kts scala cs swift "
+        "c h cc cpp cxx hpp rb php lua sql sh bash dart ex exs clj"
+    ).split()
+)
 RULES = "E9,F,B006,B023,B904,C901,PLR0912,PLR0915"
 MEASURE = re.compile(r" \((\d+) > \d+\)$")
 
@@ -36,7 +45,7 @@ def git(root: Path, *args: str, data: bytes | None = None) -> bytes:
 def committed_files(root: Path, revision: str) -> dict[str, bytes]:
     files = {}
     for entry in git(root, "ls-tree", "-r", "-z", revision).split(b"\0"):
-        if entry.endswith(b".py") and entry.startswith(b"100"):
+        if os.fsdecode(entry).endswith(SOURCE_SUFFIXES) and entry.startswith(b"100"):
             header, path = entry.split(b"\t", 1)
             files[os.fsdecode(path)] = header.split()[2]
     return files
@@ -58,8 +67,8 @@ def read_blobs(root: Path, ids: dict[str, bytes], scope: set[str]) -> dict[str, 
 
 
 def visible_paths(root: Path) -> set[str]:
-    paths = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py")
-    paths = {os.fsdecode(p) for p in paths.split(b"\0") if p}
+    paths = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    paths = {os.fsdecode(p) for p in paths.split(b"\0") if p and os.fsdecode(p).endswith(SOURCE_SUFFIXES)}
     return {p for p in paths if not (root / p).is_symlink() and (root / p).is_file()}
 
 
@@ -78,7 +87,6 @@ def snapshots(root: Path, revision: str, full: bool):
             "-z",
             revision,
             "--",
-            "*.py",
         )
         scope = (current ^ old.keys()) | {os.fsdecode(p) for p in diff.split(b"\0") if p}
     before = read_blobs(root, old, scope)
@@ -87,7 +95,7 @@ def snapshots(root: Path, revision: str, full: bool):
 
 
 @contextmanager
-def python_tree(sources: dict[str, bytes]):
+def source_tree(sources: dict[str, bytes]):
     with tempfile.TemporaryDirectory(prefix="engineering-review-") as temp:
         root = Path(temp).resolve()
         for name, content in sources.items():
@@ -142,15 +150,68 @@ class Finding:
         return self.path, self.rule, self.scope, label
 
 
+def sarif_location(root: Path, result: dict):
+    locations = result["locations"]
+    if not locations:
+        raise ValueError("Expected a SARIF source location")
+    physical = locations[0]["physicalLocation"]
+    uri = urlsplit(physical["artifactLocation"]["uri"])
+    if uri.scheme not in ("", "file") or uri.netloc or uri.query or uri.fragment or not uri.path:
+        raise ValueError("Expected a local SARIF file URI")
+    path = (root / unquote(uri.path)).resolve().relative_to(root)
+    line = physical["region"]["startLine"]
+    if type(line) is not int or line < 1 or not path.parts:
+        raise ValueError("Expected a file and positive line number in SARIF")
+    return path.as_posix(), line
+
+
+def sarif_findings(root, run, driver):
+    defaults = {
+        r["id"]: r.get("defaultConfiguration", {}).get("level", "warning") for r in driver.get("rules", [])
+    }
+    for item in run["results"]:
+        if item.get("kind", "fail") != "fail":
+            continue
+        rule = item["ruleId"]
+        level = item.get("level", defaults.get(rule, "warning"))
+        if level == "none" or any(s.get("status") == "accepted" for s in item.get("suppressions", [])):
+            continue
+        path, line = sarif_location(root, item)
+        value = {"note": 1, "warning": 2, "error": 3}[level]
+        message = item["message"]["text"]
+        if not isinstance(message, str) or not message.strip() or not rule:
+            raise ValueError("Expected a SARIF rule ID and plain text message")
+        prefix = f"{driver['name']}/"
+        yield Finding(path, line, prefix + rule.removeprefix(prefix), "", message, value)
+
+
+def read_sarif(root, path):
+    """Accept local SARIF reports only. Never run the producer or retrieve external references."""
+    data = json.loads(path.read_bytes())
+    if data["version"] != "2.1.0" or not data.get("runs"):
+        raise ValueError("Expected SARIF 2.1.0 with at least one run")
+    tools, findings = [], []
+    for run in data["runs"]:
+        if run.get("externalPropertyFileReferences") or any(
+            not x["executionSuccessful"] for x in run.get("invocations", [])
+        ):
+            raise ValueError("Expected a complete, successful, self-contained SARIF run")
+        driver = run["tool"]["driver"]
+        tools.append((driver["name"], driver.get("version") or driver.get("semanticVersion") or ""))
+        findings.extend(sarif_findings(root, run, driver))
+    return sorted(tools), findings
+
+
 def inspect(snapshot, limit: int, policy: Policy, *, deep=False, queries=()):
     sources, paths = snapshot
     graph = Graph(sources, paths, policy)
     issues = []
     extra = {}
     findings = graph.findings
-    if sources or queries:
-        with python_tree(sources) as root:
-            findings.extend(run_ruff(root, limit))
+    if graph.names or queries or (sources and deep):
+        with source_tree(sources) as root:
+            if graph.names:
+                findings.extend(run_ruff(root, limit))
             if deep:
                 extra["duplicates"] = duplicates(root)
             if queries:
@@ -202,7 +263,9 @@ def capture(root, settings, policy):
 
 def since_capture(root, saved, settings, policy, full):
     if saved["settings"] != settings:
-        raise ValueError("snapshot mismatch: use the same worktree, rules, Ruff and threshold")
+        raise ValueError(
+            "snapshot mismatch: check the schema, worktree, policy, directories, Ruff and threshold"
+        )
     sources, hashes = worktree(root)
     changed = sorted(
         k for k in saved["hashes"].keys() | hashes.keys() if saved["hashes"].get(k) != hashes.get(k)
@@ -242,7 +305,7 @@ def hotspots(totals, recent, prior, current):
 
 
 def cochanges(root, focus, count, prior, current):
-    """Find frequently co-edited Python paths. A large bulk change carries little signal."""
+    """Find frequently co-edited source paths. A large bulk change carries little signal."""
     log = git(
         root,
         "log",
@@ -264,7 +327,7 @@ def cochanges(root, focus, count, prior, current):
         if not raw or len(names) > 30:
             continue
         included += 1
-        paths = sorted(os.fsdecode(p) for p in names if p.endswith(b".py"))
+        paths = sorted(os.fsdecode(p) for p in names if os.fsdecode(p).endswith(SOURCE_SUFFIXES))
         edits.append(paths)
         totals.update(paths)
         pairs.update((a, b) for a, b in combinations(paths, 2) if not focus or a in focus or b in focus)
@@ -280,22 +343,40 @@ def cochanges(root, focus, count, prior, current):
     }
 
 
-def review(root, args):
-    version = subprocess.check_output(["ruff", "--version"], text=True).strip()
+def review_settings(root, args):
+    version = (
+        subprocess.check_output(["ruff", "--version"], text=True).strip() if shutil.which("ruff") else None
+    )
     config = args.policy.read_bytes() if args.policy else b""
-    policy = Policy(**tomllib.loads(config.decode()))
+    folders = {"acceptance": args.acceptance_dir, "scripts": args.scripts_dir}
+    overrides = {key: folder for key, folder in folders.items() if folder}
+    policy = Policy(**(tomllib.loads(config.decode()) | overrides))
     settings = {
-        "schema": 2,
+        "schema": 3,
+        "folders": overrides,
         "ruff": version,
         "threshold": args.max_complexity,
         "rules": RULES,
         "policy": hashlib.sha256(config).hexdigest(),
         "checkout": hashlib.sha256(os.fsencode(root)).hexdigest(),
     }
+    return policy, settings
+
+
+def review(root, args):
+    policy, settings = review_settings(root, args)
     if args.snapshot:
         return capture(root, settings, policy)
     args.history = args.history or (300 if args.deep else 0)
-    args.full = bool(args.full or policy.boundary or args.route or args.impact or args.history)
+    args.full = bool(
+        args.full
+        or args.policy
+        or args.acceptance_dir
+        or args.scripts_dir
+        or args.route
+        or args.impact
+        or args.history
+    )
     if args.since:
         revision = "snapshot"
         saved = json.loads(args.since.read_bytes())
@@ -310,16 +391,24 @@ def review(root, args):
         )
         old, prior, _ = inspect(before, args.max_complexity, policy)
     new, current, detail = inspect(after, args.max_complexity, policy, deep=args.deep, queries=args.impact)
+    if args.sarif:
+        (tools, before_issues), (new_tools, after_issues) = (read_sarif(root, p) for p in args.sarif)
+        if tools != new_tools:
+            raise ValueError("Compare SARIF reports from the same tools and versions")
+        prior.extend(before_issues)
+        current.extend(after_issues)
+        detail["sarif"] = {"tools": tools, "findings": [len(before_issues), len(after_issues)]}
     delta = compare_findings(prior, current)
     boundary_codes = {r["code"] for r in (*policy.boundary, *policy.pattern)} | {"ARCH06"}
     report = {
         **detail,
         "base": revision,
-        "ruff": version,
+        "ruff": settings["ruff"],
         "threshold": args.max_complexity,
         "mode": "full" if args.full else "changed",
         "changed": changed,
         "files": [len(old.lines), len(new.lines)],
+        "python_files": [len(old.python_paths), len(new.python_paths)],
         "lines": [sum(old.lines.values()), sum(new.lines.values())],
         "findings": [len(prior), len(current)],
         "delta": delta,
@@ -328,8 +417,10 @@ def review(root, args):
     }
     if args.history:
         report["history"] = cochanges(root, set(changed), args.history, prior, current)
-    if args.full:
+    if args.full and report["python_files"] != [0, 0]:
         report["graph"] = compare_graphs(old, new, set(changed), policy)
+    if (args.policy or args.route or args.acceptance_dir or args.scripts_dir) and "graph" not in report:
+        raise ValueError("Python import checks need Python files")
     if args.route:
         report["graph"]["route"] = route(new, *args.route)
     return report
@@ -344,7 +435,7 @@ def review_candidates(report):
             paths[path]["clones"] += 1
     for row in report["boundaries"]:
         paths[row["path"]]["boundary_hits"] += 1
-    for item in report["graph"]["forwarders"]:
+    for item in report.get("graph", {}).get("forwarders", []):
         paths[item["path"]]["forwarders"] += 1
     for item in report["history"]["hotspots"]:
         paths[item["path"]]["peak_complexity"] = item["complexity"]
@@ -374,14 +465,17 @@ def run(args):
 
 
 def summarize(report: dict):
+    print(f"Review ({report['mode']}) against {report['base'][:12]}")
     print(
-        f"Review ({report['mode']}) against {report['base'][:12]} | {report['ruff']} | "
-        f"C901 > {report['threshold']}"
-    )
-    print(
-        f"Changed Python paths {len(report['changed'])} | "
+        f"Changed source paths {len(report['changed'])} | "
         f"Files {report['files'][0]} → {report['files'][1]} | Lines {report['lines'][0]} → {report['lines'][1]}"
     )
+    if report["python_files"] == [0, 0]:
+        print("No Python files in scope. Use the project's native tools for lint and type checks.")
+    else:
+        print(
+            f"Python files {report['python_files'][0]} → {report['python_files'][1]} | {report['ruff']} | C901 > {report['threshold']}"
+        )
     delta = report["delta"]
     counts = " | ".join(f"{len(items)} {key}" for key, items in delta.items())
     print(f"Findings {report['findings'][0]} → {report['findings'][1]} | {counts}")
@@ -431,6 +525,8 @@ def summarize_evidence(report):
 
 
 def summarize_measurements(report):
+    if "sarif" in report:
+        print("SARIF", report["sarif"]["tools"], "findings", report["sarif"]["findings"])
     if "coverage" in report:
         data = report["coverage"]
         print("Coverage", data["counts"], "modules losing coverage", len(data["lost"]))
@@ -445,6 +541,13 @@ def summarize_measurements(report):
             f"{change['change_pct']:+.2f}%",
             "regression" if change["regression"] else "within budget",
         )
+
+
+def project_directory(value: str) -> str:
+    folder = Path(value)
+    if not folder.parts or folder.is_absolute() or ".." in folder.parts:
+        raise argparse.ArgumentTypeError("Use a directory relative to the repository root")
+    return folder.as_posix() + "/"
 
 
 def parse_args():
@@ -471,13 +574,19 @@ def parse_args():
         metavar="FILE:LINE",
         help="Find callers, callees, references and tests for a definition",
     )
-    parser.add_argument("--policy", type=Path, help="Project import boundaries (TOML)")
+    parser.add_argument("--policy", type=Path, help="Project Python import boundaries (TOML)")
+    parser.add_argument(
+        "--acceptance-dir", type=project_directory, help="Override the Python acceptance test directory"
+    )
+    parser.add_argument(
+        "--scripts-dir", type=project_directory, help="Override the Python script directory"
+    )
     parser.add_argument(
         "--history", type=int, default=0, metavar="N", help="Explore the last N non-merge commits"
     )
     parser.add_argument("--max-complexity", type=int, default=10)
     parser.add_argument(
-        "--full", action="store_true", help="Include all Git-visible Python files and graph metrics"
+        "--full", action="store_true", help="Include all supported source files and Python graph metrics"
     )
     baseline.add_argument(
         "--record-coverage",
@@ -490,6 +599,13 @@ def parse_args():
         nargs=2,
         metavar=("BEFORE", "AFTER"),
         help="Compare captured line and branch hits",
+    )
+    parser.add_argument(
+        "--sarif",
+        type=Path,
+        nargs=2,
+        metavar=("BEFORE", "AFTER"),
+        help="Compare local SARIF 2.1.0 reports from a project linter",
     )
     parser.add_argument("--trace", type=Path, help="Summarize an existing VizTracer JSON file")
     parser.add_argument(
@@ -515,9 +631,10 @@ def parse_args():
             args.route,
             args.impact,
             args.coverage,
+            args.sarif,
             args.benchmark,
             args.trace,
-            recording and args.policy,
+            recording and (args.policy or args.acceptance_dir or args.scripts_dir),
         ]
     ):
         parser.error("capture a snapshot or coverage separately from analysis")
@@ -537,6 +654,8 @@ def main() -> int:
         ValueError,
         SyntaxError,
         RuntimeError,
+        OverflowError,
+        AttributeError,
         KeyError,
         TypeError,
     ) as error:

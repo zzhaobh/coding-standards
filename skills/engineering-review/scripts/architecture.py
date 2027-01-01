@@ -167,11 +167,14 @@ class Graph:
         self.findings, self.forwarders = [], []
         self.functions, self.names, self.locations = {}, {}, {}
         self.symbols = defaultdict(list)
+        paths = {p for p in paths if p.endswith(".py")}
         source_root = "" if "src/__init__.py" in paths else "src/"
         modules = {module(p): p for p in sorted(paths)}
         for p in sorted(paths):
             modules.setdefault(module(p.removeprefix(source_root)), p)
         for path, content in sources.items():
+            if path not in paths:
+                continue
             tree = ast.parse(content, filename=path)
             self.names[path] = module(path.removeprefix(source_root))
             self.describe(path, tree)
@@ -180,6 +183,10 @@ class Graph:
         self.typing -= self.edges
         self.edges |= self.typing
         self.findings.extend(policy.findings(self, sources))
+
+    @property
+    def python_paths(self):
+        return {p for p in self.lines if p.endswith(".py")}
 
     def describe(self, path, tree):
         self.functions[path] = []
@@ -287,7 +294,8 @@ def cycle_examples(index, added):
 
 
 def compare_graphs(old: Graph, new: Graph, changed: set[str], policy: Policy) -> dict:
-    paths = old.lines.keys() | new.lines.keys()
+    paths = old.python_paths | new.python_paths
+    changed = changed & paths
     scopes = {"repository": paths}
     if policy.production:
         scopes["production"] = {p for p in paths if p.startswith(policy.production)}
@@ -323,7 +331,7 @@ def compare_graphs(old: Graph, new: Graph, changed: set[str], policy: Policy) ->
 
 def route(graph, source, target):
     for path in (source, target):
-        if path not in graph.lines:
+        if path not in graph.python_paths:
             raise ValueError(f"Unknown Python path: {path}")
     index = import_index(graph.edges - graph.typing)
     if source == target:

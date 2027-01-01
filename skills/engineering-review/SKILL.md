@@ -1,15 +1,22 @@
 ---
 name: engineering-review
-description: Review Python changes for complexity, duplicate decisions, dependency cycles, and regressions. Use during development, refactoring, pull request review, and technical debt analysis to compare the working tree with a commit or a pre-edit snapshot.
+description: Review changes across languages for duplicated decisions, coupling, complexity, performance and behavior regressions. Use during development, refactoring and pull request review. Compare Git revisions, snapshots, existing SARIF reports or matched measurements. Use Python analysis for imports, callers, coverage and traces.
 ---
 
 # Engineering Review
 
 Start with a behavior that must hold. Identify who makes the decision, which caller relies on it, and what assertion would fail if it changed. Keep reviews read-only unless the user asks for implementation. For a small change, use only the relevant checks.
 
+## Choose the evidence
+
+- Read the contribution guide, CI configuration, package manifests and test commands for the affected components. Identify generated code, external dependencies, and the project's public interfaces. Use existing repository rules before suggesting a new check.
+- For a library, check the public API, callers and compatibility. For a service, follow a request through validation, persistence and an error response. For a command-line tool, check arguments, output, exit codes and effects on disk. For a data pipeline, compare ordering, missing inputs and restart behavior. Pick the cases the change can affect.
+- Start with the native tools used by each component. Use an existing type checker, compiler, test runner or language server to verify behavior. For a mixed project, trace the contract across the language boundary and test both sides. Use `--sarif OLD NEW` for compatible linter reports. Keep project-specific decisions in the target checkout.
+- The review can proceed without the CLI. Inspect the diff, search for callers and reproduce the failure with the available tools. State any missing evidence explicitly. Never install a tool or execute project scripts just because a report or policy mentions them.
+
 ## Establish a baseline
 
-1. Read the repository's contribution guide and existing checks. Find a real caller, a valid input, and an input that should fail. Record observable contracts such as output, ordering, state transitions, and exceptions.
+1. Find a real caller, a valid input, and an input that should fail. Record observable contracts such as output, ordering, state transitions, and exceptions.
 2. Use `--base HEAD` for local edits or the merge base with the target branch for a pull request. If there are unrelated edits, capture a snapshot before starting. Leave existing work and the Git index intact.
 3. Locate [review.py](scripts/review.py) relative to this file. For a linked installation, resolve the real path first. Use the installed environment and local binaries. The example assumes the default Codex location. For a different installation set `SKILLS` to the actual parent directory. Run checks inside the target repository. If a requested tool is unavailable, report that check as incomplete.
 
@@ -28,11 +35,13 @@ python3.12 -B "$REVIEW" --snapshot > "$before"
 python3.12 -B "$REVIEW" --since "$before"
 ```
 
-Keep the snapshot outside the repository. It includes paths, hashes, and diagnostics. Remove only the temporary file you created when the review ends. For TitanInfra, pass the same `--policy` on both runs. Reuse existing results when they cover the same revision, scope, and rules.
+Keep the snapshot outside the repository. It includes paths, hashes, and diagnostics. Remove only the temporary file you created when the review ends. When the repository documents a Python policy, pass the same `--policy FILE` and directory options on both runs. Reuse existing results when they cover the same revision, scope, and rules.
 
 ## Investigate the change
 
-For a cross-module change, run `--deep --json` with the selected baseline. Read `candidates` first. Pick the affected decision with the greatest cost to its callers. Inspect the concrete lines in `duplicates.pairs`, `boundaries`, and `graph.forwarders`. Use `--impact path.py:LINE` at the definition to find its real callers, callees, and tests. Repeat the option for related definitions in one session.
+For a cross-module change, run `--deep --json` with the selected baseline. Inspect the edited paths, `duplicates.pairs` and `history.pairs` with the actual callers. Use `candidates` to prioritize files with multiple signals. Check [language and tool coverage](references/evidence.md#language-and-tool-coverage) before interpreting the result.
+
+For Python, inspect `boundaries` and `graph.forwarders`. Use `--impact path.py:LINE` at a definition to find callers, callees and tests. Repeat the option for related definitions in one session. In other languages, use the project's language server and build graph for those questions.
 
 For each candidate, name the domain term, its owner, the result consumers need, and the invariant behind that result. Sketch the current call path and the proposed shorter path. Mentally remove the module. If every caller would have to learn the same state transition, keep the operation together. If only a rename disappears, try a direct call. Check whether another supported implementation fits without changing unrelated callers.
 
@@ -40,7 +49,7 @@ For each candidate, name the domain term, its owner, the result consumers need, 
 | --- | --- | --- |
 | Complexity or branch count increased | List the new decisions, their inputs, and their side effects. | Remove repeated checks and unreachable cases first. Extract a function only if it owns a coherent operation. |
 | Two implementations look alike | Compare inputs, errors, ordering, commit points, precision, and serialized output. | Share the common operation when its contract matches. Keep independent test expectations and distinct state transitions separate. |
-| A dependency crosses a boundary or closes a cycle | Use `--full --json` to find the new edge and any return path. Locate the imported symbol and its caller. | Try passing an existing result. Keep a module if removing it would force several callers to reimplement the decision. |
+| A dependency crosses a boundary or closes a cycle | Inspect the native dependency graph. For Python, use `--full --json` to find the new edge and any return path. Locate the imported symbol and its caller. | Try passing an existing result. Keep a module if removing it would force several callers to reimplement the decision. |
 | Distant files often change together | Use `history.hotspots` and `history.pairs` to find candidates and read the relevant commits. | Identify the actual rule that forces two edits. A shared release schedule can also explain the pattern. |
 | A public interface changed | Follow aliases, factories, serialization, recovery, and tests. | Reproduce the change through a real entry point. Retain compatible readers and independent failure cases. |
 
@@ -48,9 +57,9 @@ See the [report reference](references/evidence.md) for metric definitions, custo
 
 ## Verify and report
 
-Use [measured evidence](references/evidence.md#measure-a-change) when tests move or execution changes. For trusted test suites, run `--record-coverage` separately before and after the migration on identical production sources. Pass both files to `--coverage`. Use `--trace` for observed calls and the TitanInfra guide for matched benchmarks. Avoid executing target code during a read-only review.
+Use [measured evidence](references/evidence.md#measure-a-change) when tests move or execution changes. Compare coverage before and after on identical production sources, including lost branches. For trusted Python test suites, use `--record-coverage` and `--coverage`. Use `--trace` for Python call events. Compare untraced performance measurements with `--benchmark` using the project's workload and metric definitions. Avoid executing target code during a read-only review.
 
-- Run the project's own formatter checks, lint, type checks, and affected tests. Use `--full` to account for moved code and changes in dependency direction.
+- Run the project's own formatter checks, lint, type checks, and affected tests. Account for moved code and changes in dependency direction. Use `--full` for the Python import graph.
 - Compare both successful results and expected failures. Check subclasses, dynamic registration, and runtime bindings before treating code as unused. Benchmark hot paths separately with matched inputs.
 - Rank findings by impact. For each, give the file and line, caller, failure condition or maintenance cost, smallest useful fix, and verification result. Separate pre-existing findings, regressions, improvements, and unverified paths.
 - Exit `0` means the requested checks found no regressions, `1` flags a regression for review, and `2` means the check was incomplete. Renaming or moving code, adding forwarding functions, suppressing rules, or weakening tests can hide a regression. Verify the behavior directly.

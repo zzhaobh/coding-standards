@@ -1,4 +1,4 @@
-"""Find review candidates in the same isolated Python tree used for linting."""
+"""Find review candidates in the same isolated source tree used for linting."""
 
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ def duplicates(root: Path):
     subprocess.run(
         [
             "jscpd",
-            "--format",
-            "python",
             "--min-lines",
             "6",
             "--min-tokens",

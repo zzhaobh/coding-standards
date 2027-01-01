@@ -1,0 +1,34 @@
+production = "store/"
+acceptance = "checks/scenarios/"
+scripts = "checks/"
+private_packages = ["store.plugins", "store"]
+
+[[boundary]]
+code = "APP01"
+source = "store.*"
+targets = ["checks"]
+reason = "Application imports a test"
+
+[[boundary]]
+code = "APP02"
+source = "store.data.*"
+targets = ["store.web"]
+reason = "Data access imports an HTTP endpoint"
+
+[[boundary]]
+code = "APP03"
+source = "store.plugins.*.pricing"
+targets = ["store.config.TaxPolicy"]
+reason = "Pricing should receive the resolved rate"
+
+[[boundary]]
+code = "APP04"
+source = "store.storage.*"
+targets = ["store.engine"]
+reason = "Storage imports the order processor"
+
+[[boundary]]
+code = "APP05"
+source = "store.plugins.*"
+targets = ["store.server"]
+reason = "Plugin imports its host"
