@@ -6,6 +6,8 @@ A useful check catches a specific failure and explains what a developer can do a
 
 | Change | Start here |
 | --- | --- |
+| Shared boundaries, C4 views, or parallel design work | [Architecture Design](skills/architecture-design/SKILL.md) |
+| Editable boards, source projections, and drift checks | [Board CLI](skills/architecture-design/scripts/board.py) and [board tests](tests/test_board.py) |
 | A review decision that applies across projects | [Engineering Review](skills/engineering-review/SKILL.md) |
 | A reproducible change in source discovery, SARIF, diagnostics or baseline comparison | [CLI](skills/engineering-review/scripts/review.py) |
 | Import resolution, graph metrics, or boundary matching | [Architecture analysis](skills/engineering-review/scripts/architecture.py) |

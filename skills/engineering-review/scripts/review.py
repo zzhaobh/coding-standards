@@ -215,11 +215,12 @@ def inspect(snapshot, limit: int, policy: Policy, *, deep=False, queries=()):
             if deep:
                 extra["duplicates"] = duplicates(root)
             if queries:
-                extra["impact"] = asyncio.run(impact(root, queries))
+                extra["impact"] = asyncio.run(impact(root, queries, graph))
     for path, line, rule, message in findings:
-        parents = (name for start, end, name in graph.functions[path] if start <= line <= end)
         match = MEASURE.search(message) if rule in ("C901", "PLR0912", "PLR0915") else None
-        issues.append(Finding(path, line, rule, ".".join(parents), message, int(match[1]) if match else 0))
+        issues.append(
+            Finding(path, line, rule, graph.scope(path, line), message, int(match[1]) if match else 0)
+        )
     return graph, issues, extra
 
 
@@ -247,14 +248,38 @@ def worktree(root: Path):
     return files, {p: hashlib.sha256(content).hexdigest() for p, content in files.items()}
 
 
-def capture(root, settings, policy):
+def snapshot_changes(saved, settings, hashes):
+    if saved["settings"] != settings:
+        raise ValueError(
+            "snapshot mismatch: check the schema, worktree, policy, directories, Ruff and threshold"
+        )
+    old = saved["hashes"]
+    return {k for k in old.keys() | hashes.keys() if old.get(k) != hashes.get(k)}
+
+
+def capture(root, settings, policy, refresh):
     sources, hashes = worktree(root)
-    graph, issues, _ = inspect((sources, sources.keys()), settings["threshold"], policy)
+    current = sources
+    if refresh:
+        saved = json.loads(refresh.read_bytes())
+        changed = snapshot_changes(saved, settings, hashes)
+        if not changed:
+            return saved
+        # A new module can resolve an old import. Transitive policy checks also need all callers.
+        if sources.keys() == saved["hashes"].keys() and not policy.boundary:
+            current = {p: sources[p] for p in sorted(changed)}
+    graph, issues, _ = inspect((current, sources.keys()), settings["threshold"], policy)
+    if current is not sources:
+        graph.lines = saved["lines"] | graph.lines
+        graph.cli.update(set(saved["entries"]) - current.keys())
+        graph.edges.update((a, b) for a, b in saved["edges"] if a not in current)
+        graph.typing.update((a, b) for a, b in saved["typing"] if a not in current)
+        issues.extend(Finding(**f) for f in saved["issues"] if f["path"] not in current)
     return {
         "settings": settings,
         "hashes": hashes,
         "lines": graph.lines,
-        "issues": [asdict(x) for x in issues],
+        "issues": [asdict(x) for x in sorted(issues, key=lambda f: (f.path, f.line, f.rule, f.message))],
         "entries": sorted(graph.cli),
         "edges": sorted(graph.edges),
         "typing": sorted(graph.typing),
@@ -262,14 +287,8 @@ def capture(root, settings, policy):
 
 
 def since_capture(root, saved, settings, policy, full):
-    if saved["settings"] != settings:
-        raise ValueError(
-            "snapshot mismatch: check the schema, worktree, policy, directories, Ruff and threshold"
-        )
     sources, hashes = worktree(root)
-    changed = sorted(
-        k for k in saved["hashes"].keys() | hashes.keys() if saved["hashes"].get(k) != hashes.get(k)
-    )
+    changed = sorted(snapshot_changes(saved, settings, hashes))
     scope = saved["hashes"].keys() | hashes.keys() if full else set(changed)
     old = Graph({}, set(), policy)
     old.lines = {p: n for p, n in saved["lines"].items() if p in scope}
@@ -366,7 +385,7 @@ def review_settings(root, args):
 def review(root, args):
     policy, settings = review_settings(root, args)
     if args.snapshot:
-        return capture(root, settings, policy)
+        return capture(root, settings, policy, args.refresh)
     args.history = args.history or (300 if args.deep else 0)
     args.full = bool(
         args.full
@@ -560,6 +579,7 @@ def parse_args():
     baseline.add_argument(
         "--snapshot", action="store_true", help="Write a local pre-edit baseline to stdout"
     )
+    baseline.add_argument("--refresh", type=Path, help="Incrementally update a local snapshot on stdout")
     baseline.add_argument(
         "--since", type=Path, help="Compare against a pre-edit baseline, including dirty files"
     )
@@ -571,8 +591,8 @@ def parse_args():
         "--impact",
         action="append",
         default=[],
-        metavar="FILE:LINE",
-        help="Find callers, callees, references and tests for a definition",
+        metavar="FILE:LINE_OR_QUALNAME",
+        help="Find callers, callees, references and tests by definition line or qualified Python name",
     )
     parser.add_argument("--policy", type=Path, help="Project Python import boundaries (TOML)")
     parser.add_argument(
@@ -620,6 +640,7 @@ def parse_args():
     )
     parser.add_argument("--json", action="store_true", help="Print complete machine-readable deltas")
     args = parser.parse_args()
+    args.snapshot = args.snapshot or args.refresh is not None
     recording = args.record_coverage is not None
     if recording and len(args.record_coverage) < 2:
         parser.error("use --record-coverage DIR SCRIPT or DIR -m MODULE")

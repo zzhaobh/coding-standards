@@ -1,0 +1,66 @@
+{
+  "title": "System landscape · Retail operations · Arrows point to the provider",
+  "boundary": "Retail operations",
+  "nodes": {
+    "buyer": {
+      "name": "Buyer",
+      "kind": "Person_Ext",
+      "description": "Places an order"
+    },
+    "support": {
+      "name": "Support agent",
+      "kind": "Person",
+      "description": "Investigates delivery delays"
+    },
+    "checkout": {
+      "name": "Checkout",
+      "kind": "System",
+      "description": "Records orders and issues receipts"
+    },
+    "tracking": {
+      "name": "Delivery tracking",
+      "kind": "System",
+      "description": "Explains the latest order status"
+    },
+    "carrier": {
+      "name": "Carrier",
+      "kind": "System_Ext",
+      "description": "Provides shipment updates"
+    }
+  },
+  "edges": [
+    [
+      "buyer",
+      "Places orders",
+      "checkout"
+    ],
+    [
+      "support",
+      "Looks up deliveries",
+      "tracking"
+    ],
+    [
+      "tracking",
+      "Reads order IDs",
+      "checkout"
+    ],
+    [
+      "tracking",
+      "Requests parcel status",
+      "carrier"
+    ]
+  ],
+  "watch": {
+    "checkout": [
+      "cmd/checkout/*",
+      "internal/orders/*",
+      "contracts/order*.ts",
+      "workers/receipt/*",
+      "migrations/*.sql"
+    ],
+    "tracking": [
+      "tracking/*",
+      "contracts/order*.ts"
+    ]
+  }
+}

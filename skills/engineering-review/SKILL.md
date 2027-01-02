@@ -41,7 +41,9 @@ Keep the snapshot outside the repository. It includes paths, hashes, and diagnos
 
 For a cross-module change, run `--deep --json` with the selected baseline. Inspect the edited paths, `duplicates.pairs` and `history.pairs` with the actual callers. Use `candidates` to prioritize files with multiple signals. Check [language and tool coverage](references/evidence.md#language-and-tool-coverage) before interpreting the result.
 
-For Python, inspect `boundaries` and `graph.forwarders`. Use `--impact path.py:LINE` at a definition to find callers, callees and tests. Repeat the option for related definitions in one session. In other languages, use the project's language server and build graph for those questions.
+For Python, inspect `boundaries` and `graph.forwarders`. Use `--impact path.py:LINE` or `--impact path.py:Owner.method` to find callers, callees and tests. Repeat the option for related definitions in one session. In other languages, use the project's language server and build graph for those questions.
+
+When a shared design or whiteboard is in scope, pass the JSON report to [Architecture Design](../architecture-design/SKILL.md) if available. Use `--refresh FILE` to update a local import snapshot on stdout, keeping the original baseline intact. Check changed relationships against an actual caller and its failure case. In a parallel change, review the merged result against the common baseline so a dependency cycle or duplicated policy spanning two patches stays visible.
 
 For each candidate, name the domain term, its owner, the result consumers need, and the invariant behind that result. Sketch the current call path and the proposed shorter path. Mentally remove the module. If every caller would have to learn the same state transition, keep the operation together. If only a rename disappears, try a direct call. Check whether another supported implementation fits without changing unrelated callers.
 

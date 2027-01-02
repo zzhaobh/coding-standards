@@ -1,0 +1,17 @@
+@startuml
+!include <C4/C4_Context>
+LAYOUT_LEFT_RIGHT()
+title System landscape · Retail operations · Arrows point to the provider
+Person_Ext(n_buyer, "Buyer", "Places an order")
+System_Ext(n_carrier, "Carrier", "Provides shipment updates")
+Enterprise_Boundary(scope, "Retail operations") {
+  System(n_checkout, "Checkout", "Records orders and issues receipts")
+  Person(n_support, "Support agent", "Investigates delivery delays")
+  System(n_tracking, "Delivery tracking", "Explains the latest order status")
+}
+Rel(n_buyer, n_checkout, "Places orders")
+Rel(n_support, n_tracking, "Looks up deliveries")
+Rel(n_tracking, n_checkout, "Reads order IDs")
+Rel(n_tracking, n_carrier, "Requests parcel status")
+SHOW_LEGEND()
+@enduml

@@ -3,7 +3,12 @@
 [![Check skills](https://github.com/zzhaobh/coding-standards/actions/workflows/review.yml/badge.svg)](https://github.com/zzhaobh/coding-standards/actions/workflows/review.yml)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-[`$engineering-review`](skills/engineering-review/SKILL.md) helps an agent review changes in a library, service, command-line tool, or mixed-language repository. Follow one decision from its caller to its observable effect, then verify the change with the project's existing checks.
+Two skills help developers and coding agents design a change, trace its impact, and verify the result in a library, service, command-line tool or mixed-language repository.
+
+| Skill | Use it to |
+| --- | --- |
+| [`$architecture-design`](skills/architecture-design/SKILL.md) | Choose a [C4 view](skills/architecture-design/references/c4.md), maintain an [editable board](skills/architecture-design/references/boards.md), and [coordinate agents](skills/architecture-design/references/collaboration.md) around shared contracts. |
+| [`$engineering-review`](skills/engineering-review/SKILL.md) | Follow a decision from a real caller to an observable effect. Compare changes, test the contract, and check performance with project evidence. |
 
 The local CLI compares Git revisions, finds duplicate code and co-changes, reads reports from other linters, and compares performance measurements. It also includes Python import, complexity, call, and coverage analysis. Each project maintains its own rules and examples.
 
@@ -12,12 +17,14 @@ The local CLI compares Git revisions, finds duplicate code and co-changes, reads
 | Question | CLI | Implementation and evidence |
 | --- | --- | --- |
 | What changed across languages? | `--base REF`, `--snapshot`, `--since FILE` | [Git and source snapshots](skills/engineering-review/references/evidence.md#choose-a-baseline) cover supported source paths, including staged, unstaged, and untracked files. |
+| Which design decisions need review? | `board.py MODEL --affected-by REPORT` | Match changed paths to stable IDs and report unmapped files. Keep actual and proposed behavior separate. |
+| Does a whiteboard reflect current evidence? | `--refresh SNAPSHOT`, `board.py INPUT VIEW.drawio --check` | Update a review snapshot, then compare editable shapes and relationships without writing. [Generate Mermaid](skills/architecture-design/references/boards.md) from the same evidence. |
 | Did the project's linter find a new problem? | `--sarif OLD NEW` | [SARIF 2.1.0](skills/engineering-review/references/evidence.md#compare-linter-reports) compares findings and severity across local reports from the same tools. |
 | Did a Python function get harder to maintain? | `--base HEAD` | [Ruff](skills/engineering-review/scripts/review.py) compares complexity, branches, statements, and other diagnostics by lexical scope. |
 | Did a helper hide a forbidden Python import? | `--policy FILE`, `--route A.py B.py` | [Grimp and Python AST](skills/engineering-review/scripts/architecture.py) follow indirect imports, including local imports, and report the shortest path. |
 | Where are the Python cycles and thin wrappers? | `--full` | Inspect strongly connected components, candidate edges to break cycles, and functions that simply forward their arguments. |
 | Which implementations might be duplicates? | `--deep` | [jscpd](skills/engineering-review/scripts/impact.py) locates exact, renamed, and similar code. The review combines clone spans, forwarding functions, policy findings, and history by file. |
-| Who depends on a Python symbol? | `--impact FILE:LINE` | [basedpyright](skills/engineering-review/scripts/impact.py) finds callers, callees, references, and test files in one language server session. |
+| Who depends on a Python symbol? | `--impact FILE:LINE` or `--impact FILE:Class.method` | [basedpyright](skills/engineering-review/scripts/impact.py) finds callers, callees, references, and test files in one language server session. |
 | Which files change together? | `--history 300` | Find files edited together across languages. For Python, check complexity and edit frequency together. |
 | Can a recurring mistake become a rule? | `--policy FILE` | [ast-grep](skills/engineering-review/references/evidence.md#structural-rules) checks structural patterns and verifies a failing and a passing example before scanning. |
 | Did a Python test migration lose coverage? | `--record-coverage`, `--coverage OLD NEW` | [coverage.py](skills/engineering-review/scripts/evidence.py) compares executed lines and branch pairs on identical production sources. |
@@ -37,23 +44,53 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 export SKILLS="$PWD/skills"
 export REVIEW="$SKILLS/engineering-review/scripts/review.py"
+export BOARD="$SKILLS/architecture-design/scripts/board.py"
 python -m pip install -r "$SKILLS/engineering-review/requirements.txt"
 npm install --prefix "$SKILLS/engineering-review" --ignore-scripts --no-package-lock --no-audit --no-fund
 export PATH="$SKILLS/engineering-review/node_modules/.bin:$PATH"
 python -B "$REVIEW" --deep
 ```
 
-To install the skill for Codex, run the following in the same shell. This preserves existing entries. Keep the clone in place. Other agents can read the directory containing `SKILL.md` directly.
+To install both skills for Codex, run the following in the same shell. This preserves existing entries. Keep the clone in place. Other agents can read each directory containing `SKILL.md` directly.
 
 ```bash
 dest="${CODEX_HOME:-$HOME/.codex}/skills"
 mkdir -p "$dest"
-if [ ! -e "$dest/engineering-review" ] && [ ! -L "$dest/engineering-review" ]; then
-  ln -s "$SKILLS/engineering-review" "$dest/engineering-review"
-fi
+for skill in engineering-review architecture-design; do
+  if [ ! -e "$dest/$skill" ] && [ ! -L "$dest/$skill" ]; then
+    ln -s "$SKILLS/$skill" "$dest/$skill"
+  fi
+done
 ```
 
 In a new shell, activate the environment and restore the exports above. For coverage runs, use a Python environment that also has your target project's test dependencies.
+
+## Try the architecture workflow
+
+![Retail system landscape showing the order and delivery dependencies](examples/landscape.png)
+
+Use this [system landscape](skills/architecture-design/references/landscape.json) to identify which systems share an order event. Zoom into Checkout to review its storage and publication boundaries. Both views are available as editable source.
+
+| View | Whiteboard | C4-PlantUML |
+| --- | --- | --- |
+| Retail operations | [landscape.drawio](examples/landscape.drawio) | [landscape.puml](examples/landscape.puml) |
+| Order placement | [checkout.drawio](examples/checkout.drawio) | [checkout.puml](examples/checkout.puml) |
+
+Open the [editable checkout whiteboard](examples/checkout.drawio) in draw.io. Its [source model](skills/architecture-design/references/checkout.json) describes a synthetic system with an API, a database, a topic and a worker. The [board CLI](skills/architecture-design/scripts/board.py) uses Python 3.12+ alone for a reviewed model. From the clone, reproduce the example or render a real call path through this repository.
+
+```bash
+work="$(mktemp -d)"
+model="$SKILLS/architecture-design/references/checkout.json"
+python -B "$BOARD" "$model" "$work/checkout.drawio"
+python -B "$BOARD" "$model" --mermaid > "$work/checkout.mmd"
+python -B "$BOARD" "$model" --plantuml > "$work/checkout.puml"
+python -B "$REVIEW" --impact skills/engineering-review/scripts/review.py:inspect --json > "$work/review.json"
+python -B "$BOARD" "$work/review.json" "$work/calls.drawio" --include 'skills/engineering-review/*'
+```
+
+Open the first file in draw.io, move a shape, add a note, and save uncompressed XML. Repeating the same command preserves the layout. Use `--check` for a dry run. [Render C4-PlantUML locally](skills/architecture-design/references/boards.md#render-c4-plantuml-locally) with the bundled C4 library. [Incremental updates](skills/architecture-design/references/boards.md) cover imports, calls, recorded behavior and design edits. A changed file is a reason to verify an assumption before revising a shared design.
+
+> $architecture-design Trace a failed order through checkout and receipt delivery. Show who owns retries. Compare the current behavior with the proposed change. Give the provider and consumer agents independent tasks and one shared recovery test.
 
 ## Review a change
 

@@ -188,6 +188,9 @@ class Graph:
     def python_paths(self):
         return {p for p in self.lines if p.endswith(".py")}
 
+    def scope(self, path, line):
+        return ".".join(name for start, end, name in self.functions.get(path, ()) if start <= line <= end)
+
     def describe(self, path, tree):
         self.functions[path] = []
         for node in ast.walk(tree):

@@ -1,0 +1,61 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile>
+  <diagram id="architecture-design" name="Architecture">
+    <mxGraphModel page="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <object id="cs-heading" label="System landscape · Retail operations · Arrows point to the provider" sourceLabel="System landscape · Retail operations · Arrows point to the provider">
+          <mxCell vertex="1" parent="1" style="rounded=1;html=0;align=left;fontSize=16;fontStyle=1;whiteSpace=wrap;spacingLeft=18;fillColor=#0f3445;strokeColor=none;fontColor=#ffffff;">
+            <mxGeometry x="40" y="24" width="1140" height="64" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-0f1028ff4fe5be0a32df" label="Support agent [Person]&#10;Investigates delivery delays" sourceLabel="Support agent [Person]&#10;Investigates delivery delays">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="40" y="120" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-b812f280461b1ef16df3" label="Delivery tracking [Software system]&#10;Explains the latest order status" sourceLabel="Delivery tracking [Software system]&#10;Explains the latest order status">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="480" y="120" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-c3ac2a4ab4cd4618c12f" label="Buyer [External person]&#10;Places an order" sourceLabel="Buyer [External person]&#10;Places an order">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="480" y="280" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-ab2728aca860e5632a09" label="Carrier [External software system]&#10;Provides shipment updates" sourceLabel="Carrier [External software system]&#10;Provides shipment updates">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="920" y="120" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-f9f77b923b27b0243024" label="Checkout [Software system]&#10;Records orders and issues receipts" sourceLabel="Checkout [Software system]&#10;Records orders and issues receipts">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="920" y="280" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-b22e39c99587eae7008a" label="Looks up deliveries" sourceLabel="Looks up deliveries">
+          <mxCell edge="1" source="cs-0f1028ff4fe5be0a32df" target="cs-b812f280461b1ef16df3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.500;entryY=0.500;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-53fe50a7f945e6a30075" label="Requests parcel status" sourceLabel="Requests parcel status">
+          <mxCell edge="1" source="cs-b812f280461b1ef16df3" target="cs-ab2728aca860e5632a09" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.333;entryY=0.500;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-ef6eecfade12d19ad343" label="Reads order IDs" sourceLabel="Reads order IDs">
+          <mxCell edge="1" source="cs-b812f280461b1ef16df3" target="cs-f9f77b923b27b0243024" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.667;entryY=0.333;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-56b39948bbf3f2ada2a9" label="Places orders" sourceLabel="Places orders">
+          <mxCell edge="1" source="cs-c3ac2a4ab4cd4618c12f" target="cs-f9f77b923b27b0243024" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.500;entryY=0.667;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

@@ -66,14 +66,25 @@ def duplicates(root: Path):
     }
 
 
-def definition(root, location):
-    path, _, number = location.rpartition(":")
+def definition(root, location, graph):
+    path, _, selector = location.rpartition(":")
     file = (root / path).resolve()
     if not file.is_relative_to(root) or file.suffix != ".py" or not file.is_file():
         raise ValueError(f"Unknown source file: {location}")
     text = file.read_text(encoding="utf-8-sig")
     lines = text.splitlines()
-    line = int(number)
+    path = file.relative_to(root).as_posix()
+    if selector.isdecimal():
+        line = int(selector)
+    else:
+        matches = [
+            start
+            for start, _, name in graph.functions.get(path, ())
+            if name == selector.split(".")[-1] and graph.scope(path, start) == selector
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one definition for {location}, found {len(matches)}. Use FILE:LINE")
+        line = matches[0]
     match = (
         re.match(r"\s*(?:async\s+def|def|class)\s+(\w+)", lines[line - 1])
         if 0 < line <= len(lines)
@@ -122,15 +133,9 @@ async def references(client, root, doc, position):
     return refs, aliases
 
 
-async def symbol_impact(client, root, location):
+async def symbol_impact(client, root, location, doc, position):
     from lsprotocol import types as t
 
-    path, text, line, column = definition(root, location)
-    doc = t.TextDocumentIdentifier(path.as_uri())
-    position = t.Position(line, column)
-    client.text_document_did_open(
-        t.DidOpenTextDocumentParams(t.TextDocumentItem(doc.uri, "python", 1, text))
-    )
     items = await client.text_document_prepare_call_hierarchy_async(
         t.CallHierarchyPrepareParams(doc, position)
     )
@@ -146,7 +151,6 @@ async def symbol_impact(client, root, location):
     outgoing = await client.call_hierarchy_outgoing_calls_async(
         t.CallHierarchyOutgoingCallsParams(items[0])
     )
-    client.text_document_did_close(t.DidCloseTextDocumentParams(doc))
 
     def relative(uri):
         path = Path(unquote(urlsplit(uri).path))
@@ -160,7 +164,12 @@ async def symbol_impact(client, root, location):
         "references": sites,
         "tests": sorted(tests),
         "callers": [
-            {"name": c.from_.name, "path": p, "lines": sorted(r.start.line + 1 for r in c.from_ranges)}
+            {
+                "name": c.from_.name,
+                "path": p,
+                "line": c.from_.selection_range.start.line + 1,
+                "lines": sorted(r.start.line + 1 for r in c.from_ranges),
+            }
             for c in callers or ()
             if (p := relative(c.from_.uri))
         ],
@@ -172,7 +181,7 @@ async def symbol_impact(client, root, location):
     }
 
 
-async def impact(root: Path, queries):
+async def impact(root: Path, queries, graph):
     """Use a single workspace session. Open-file mode misses references in other files."""
     from lsprotocol import types as t
     from pygls.lsp.client import BaseLanguageClient
@@ -202,7 +211,27 @@ async def impact(root: Path, queries):
             client.workspace_did_change_configuration(
                 t.DidChangeConfigurationParams({"basedpyright": {"analysis": analysis}})
             )
-            return [await symbol_impact(client, root, query) for query in queries]
+            # Closing a caller between queries can remove its references from basedpyright.
+            # Open each document once for the lifetime of this short-lived session.
+            documents, targets = {}, []
+            for query in queries:
+                path, text, line, column = definition(root, query, graph)
+                documents[path.as_uri()] = text
+                location = f"{path.relative_to(root).as_posix()}:{line + 1}"
+                targets.append(
+                    (location, t.TextDocumentIdentifier(path.as_uri()), t.Position(line, column))
+                )
+            for uri, text in sorted(documents.items()):
+                client.text_document_did_open(
+                    t.DidOpenTextDocumentParams(t.TextDocumentItem(uri, "python", 1, text))
+                )
+            results = [await symbol_impact(client, root, *target) for target in targets]
+            for item in results:
+                path, _, number = item["definition"].rpartition(":")
+                item["qualified"] = graph.scope(path, int(number))
+                for site in item["callers"] + item["callees"]:
+                    site["qualified"] = graph.scope(site["path"], site["line"]) or site["name"]
+            return results
     finally:
         async with asyncio.timeout(10):
             await client.shutdown_async(None)

@@ -111,6 +111,24 @@ class ReviewTest(unittest.TestCase):
         self.review("--since", saved, "--max-complexity", "8", expected=2)
         self.review("--since", saved, "--policy", self.policy, expected=2)
 
+    def test_refresh_matches_fresh_snapshot_even_when_an_unchanged_import_resolves(self):
+        self.write("caller.py", "from a import decide\nimport late\nprint(decide(late.x))\n")
+        self.write("broken.py", "print(undefined)\n")
+        state = self.review("--snapshot")
+        saved = self.write("before.json", json.dumps(state))
+        self.assertEqual(self.review("--refresh", saved), state)
+        self.review("--refresh", saved, "--max-complexity", "9", expected=2)
+        self.write("a.py", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import obsolete\n")
+        changed = self.review("--refresh", saved)
+        self.assertIn(["a.py", "obsolete.py"], changed["typing"])
+        self.assertEqual(changed, self.review("--snapshot"))
+        self.write("late.py", "x = 1\n")
+        added = self.review("--refresh", saved)
+        self.assertIn(["caller.py", "late.py"], added["edges"])
+        self.assertEqual(added, self.review("--snapshot"))
+        (self.root / "a.py").unlink()
+        self.assertEqual(self.review("--refresh", saved), self.review("--snapshot"))
+
     def test_literal_dynamic_import_and_project_boundaries(self):
         self.write(
             "store/data/source.py",
@@ -272,6 +290,33 @@ valid="isinstance(x, Layout)"
         self.assertEqual(result["name"], "compute")
         self.assertEqual({x["name"] for x in result["callers"]}, {"run", "test_small"})
         self.assertIn("tests/test_logic.py", result["tests"])
+
+    def test_batch_impact_keeps_caller_files_visible_in_both_orders(self):
+        self.write("logic.py", "def compute(x): return x + 1\n")
+        self.write(
+            "driver.py",
+            "from logic import compute\ndef run(): return work()\ndef work(): return compute(3)\n",
+        )
+        targets = ["driver.py:2", "driver.py:3", "logic.py:1"]
+        for order in (targets, targets[::-1]):
+            batch = self.review(*(v for p in order for v in ("--impact", p)))["impact"]
+            self.assertEqual([r["definition"] for r in batch], order)
+            hits = {r["name"]: r for r in batch}
+            self.assertEqual([c["name"] for c in hits["work"]["callees"]], ["compute"])
+            self.assertEqual([c["name"] for c in hits["compute"]["callers"]], ["work"])
+            self.assertIn({"path": "driver.py", "line": 3}, hits["compute"]["references"])
+            self.assertEqual([c["name"] for c in hits["work"]["callers"]], ["run"])
+
+    def test_stable_method_queries_and_ambiguous_definitions(self):
+        source = "class A:\n    def run(self): return B().run()\nclass B:\n    def run(self): return 3\n"
+        for prefix in ("", "\n\n"):
+            self.write("methods.py", prefix + source)
+            a, b = self.review("--impact", "methods.py:A.run", "--impact", "methods.py:B.run")["impact"]
+            self.assertEqual(a["qualified"], "A.run")
+            self.assertIn("B.run", [c["qualified"] for c in a["callees"]])
+            self.assertEqual([c["qualified"] for c in b["callers"]], ["A.run"])
+        self.write("methods.py", source + source)
+        self.review("--impact", "methods.py:A.run", expected=2)
 
     def test_deep_review_connects_clones_and_hotspots_without_source_text(self):
         self.write("a.py", decisions(16))

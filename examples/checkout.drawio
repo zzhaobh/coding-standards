@@ -1,0 +1,61 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile>
+  <diagram id="architecture-design" name="Architecture">
+    <mxGraphModel page="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <object id="cs-heading" label="Checkout containers · Order placement · Arrows show dependencies" sourceLabel="Checkout containers · Order placement · Arrows show dependencies">
+          <mxCell vertex="1" parent="1" style="rounded=1;html=0;align=left;fontSize=16;fontStyle=1;whiteSpace=wrap;spacingLeft=18;fillColor=#0f3445;strokeColor=none;fontColor=#ffffff;">
+            <mxGeometry x="40" y="24" width="1140" height="64" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-c3ac2a4ab4cd4618c12f" label="Buyer [External person]&#10;Places an order" sourceLabel="Buyer [External person]&#10;Places an order">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="40" y="120" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-69a641e9f97ee422dc24" label="Checkout API [Container · Go]&#10;Validates and records orders" sourceLabel="Checkout API [Container · Go]&#10;Validates and records orders">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="480" y="120" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-863a19a58b37e4515da4" label="Receipt worker [Container · Python]&#10;Sends one receipt per order" sourceLabel="Receipt worker [Container · Python]&#10;Sends one receipt per order">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="480" y="280" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-33f7b61c6e0c31edcc17" label="Orders [Data store · PostgreSQL]&#10;Stores orders and idempotency keys" sourceLabel="Orders [Data store · PostgreSQL]&#10;Stores orders and idempotency keys">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="920" y="120" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-8d2b7a45c01f46182ca1" label="Order placed [Queue or topic · Kafka topic]&#10;Carries committed order IDs" sourceLabel="Order placed [Queue or topic · Kafka topic]&#10;Carries committed order IDs">
+          <mxCell vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;html=0;fillColor=#e0f2fe;strokeColor=#0369a1;fontColor=#0c4a6e;fontSize=13;">
+            <mxGeometry x="920" y="280" width="260" height="96" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-aeeeffd9201e403b6e9c" label="Publishes via Kafka" sourceLabel="Publishes via Kafka">
+          <mxCell edge="1" source="cs-69a641e9f97ee422dc24" target="cs-8d2b7a45c01f46182ca1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.333;entryY=0.333;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-279163124fba1225893b" label="Stores via SQL" sourceLabel="Stores via SQL">
+          <mxCell edge="1" source="cs-69a641e9f97ee422dc24" target="cs-33f7b61c6e0c31edcc17" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.667;entryY=0.500;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-fda73dd69a1697fa80ef" label="Submits via HTTPS" sourceLabel="Submits via HTTPS">
+          <mxCell edge="1" source="cs-c3ac2a4ab4cd4618c12f" target="cs-69a641e9f97ee422dc24" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.500;entryY=0.500;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+        <object id="cs-774fd4f03776f806eda1" label="Reads via Kafka" sourceLabel="Reads via Kafka">
+          <mxCell edge="1" source="cs-863a19a58b37e4515da4" target="cs-8d2b7a45c01f46182ca1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=0;endArrow=block;strokeColor=#64748b;exitX=1;entryX=0;labelBackgroundColor=#ffffff;fontColor=#1e293b;fontSize=12;exitY=0.500;entryY=0.667;">
+            <mxGeometry relative="1" as="geometry" />
+          </mxCell>
+        </object>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

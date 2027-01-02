@@ -1,0 +1,17 @@
+@startuml
+!include <C4/C4_Container>
+LAYOUT_LEFT_RIGHT()
+title Checkout containers · Order placement · Arrows show dependencies
+Person_Ext(n_buyer, "Buyer", "Places an order")
+System_Boundary(scope, "Checkout") {
+  Container(n_api, "Checkout API", "Go", "Validates and records orders")
+  ContainerQueue(n_events, "Order placed", "Kafka topic", "Carries committed order IDs")
+  Container(n_mailer, "Receipt worker", "Python", "Sends one receipt per order")
+  ContainerDb(n_orders, "Orders", "PostgreSQL", "Stores orders and idempotency keys")
+}
+Rel(n_api, n_events, "Publishes via Kafka")
+Rel(n_api, n_orders, "Stores via SQL")
+Rel(n_buyer, n_api, "Submits via HTTPS")
+Rel(n_mailer, n_events, "Reads via Kafka")
+SHOW_LEGEND()
+@enduml

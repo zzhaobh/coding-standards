@@ -1,0 +1,72 @@
+{
+  "title": "Checkout containers · Order placement · Arrows show dependencies",
+  "boundary": "Checkout",
+  "nodes": {
+    "buyer": {
+      "name": "Buyer",
+      "kind": "Person_Ext",
+      "description": "Places an order"
+    },
+    "api": {
+      "name": "Checkout API",
+      "kind": "Container",
+      "description": "Validates and records orders",
+      "technology": "Go"
+    },
+    "orders": {
+      "name": "Orders",
+      "kind": "ContainerDb",
+      "description": "Stores orders and idempotency keys",
+      "technology": "PostgreSQL"
+    },
+    "events": {
+      "name": "Order placed",
+      "kind": "ContainerQueue",
+      "description": "Carries committed order IDs",
+      "technology": "Kafka topic"
+    },
+    "mailer": {
+      "name": "Receipt worker",
+      "kind": "Container",
+      "description": "Sends one receipt per order",
+      "technology": "Python"
+    }
+  },
+  "edges": [
+    [
+      "buyer",
+      "Submits via HTTPS",
+      "api"
+    ],
+    [
+      "api",
+      "Stores via SQL",
+      "orders"
+    ],
+    [
+      "api",
+      "Publishes via Kafka",
+      "events"
+    ],
+    [
+      "mailer",
+      "Reads via Kafka",
+      "events"
+    ]
+  ],
+  "watch": {
+    "api": [
+      "cmd/checkout/*.go",
+      "internal/orders/*.go"
+    ],
+    "orders": [
+      "migrations/*.sql"
+    ],
+    "events": [
+      "contracts/*.ts"
+    ],
+    "mailer": [
+      "workers/receipt/*.py"
+    ]
+  }
+}
