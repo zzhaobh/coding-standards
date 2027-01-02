@@ -5,7 +5,24 @@ description: Choose a design and verification scope for a software change, from 
 
 # Architecture Design
 
+## Primary architecture principle
+
+> **Every recurring design decision should have one authoritative owner and one obvious place to extend it.**
+
 Start with the decision the reader needs to make. Identify one real caller, outcome and credible failure. Work within the project's existing model, board or notation. For a requested edit, update only the affected artifacts.
+
+| Long-term acceptance criterion | Design question |
+|---|---|
+| Single Ownership | Which function, type or module decides the rule? Who consumes its result? |
+| Single Choice | Where is the one authoritative set of alternatives? For an open set, how do consumers discover implementations through one contract? |
+| Locality of Change | Where would a maintainer add the next variant? Which production edits belong together there? |
+| Open-Closed Principle | If the variant fits the existing contract, which core paths and unrelated callers stay unchanged? |
+
+**Guardrails against overdesign**
+
+- One responsibility can span several files. Keep its decision easy to find.
+- Reuse the existing implementation first. Avoid speculative abstractions, extra registries and layers that only forward calls.
+- Preserve independent business constraints, boundary checks and test expectations, even when their values coincide.
 
 ## Choose the scope from the task
 
@@ -29,11 +46,11 @@ Read the [C4 field guide](references/c4.md) when choosing a view, drawing bounda
 
 ## Rehearse the next extension
 
-When a feature adds a variant of an existing capability, name the decision that varies and the **one place a maintainer would go to add the next variant**. Apply [Single Choice](https://bertrandmeyer.com/wp-content/upLoads/OOSC2.pdf#page=93) to each independent decision. Keep any exhaustive list with its owner. Consumers use the selected behavior or capability. An open collection of plugins can share one discovery contract without a central list.
+Exercise the [four criteria](#primary-architecture-principle) with one plausible extension. For example, consider adding a format to an existing exporter.
 
-1. Trace one current variant from selection through use and rejection. Locate the authoritative declaration, binding and consumers. Prefer an existing function, type or configuration. A small closed set can use one local switch. Introduce a hook only for a real need for independent implementations.
-2. Try a plausible sibling with the same contract. Predict which production decisions change and which callers stay untouched. If the parser, scheduler and exporter must each learn another format name, find the repeated decision. Derive validation and help from the owner's data when their semantics agree.
-3. Check a supported variant and an unknown or unsupported one at a real caller. Keep independent protocol, security and compatibility decisions explicit. A new capability or a changed contract can legitimately require coordinated edits. Count independent decisions, never files. Keep tests, migrations and documentation wherever their owners need them.
+1. Trace one format from selection to output. Find where an unknown format fails. A small closed set can use one local switch. Use a hook when implementations genuinely need to vary independently.
+2. If the parser, scheduler and exporter each need a new branch, apply [Single Choice](https://bertrandmeyer.com/wp-content/upLoads/OOSC2.pdf#page=93). Derive help and validation from the existing format table when they describe the same set. A versioned protocol may deliberately allow fewer formats.
+3. Verify a supported case and a rejection through a real caller. If the new format requires a contract change, identify the missing behavior and affected consumers. Keep migrations, tests and documentation with their owners.
 
 When a diagram helps, mark the owner, binding and stable consumers on the existing view. Use a [focused call view](references/boards.md#inspect-a-python-call-index) to compare the predicted and actual change. Skip new registries, wrappers and diagrams that add no decision or evidence.
 

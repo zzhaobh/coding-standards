@@ -5,7 +5,24 @@ description: Select and run checks during development, refactoring and review, f
 
 # Engineering Review
 
+## Primary architecture principle
+
+> **Every recurring design decision should have one authoritative owner and one obvious place to extend it.**
+
 Start with a behavior that must hold. Identify who makes the decision, which caller relies on it, and what assertion would fail if it changed. Keep reviews read-only unless the user asks for implementation.
+
+| Long-term acceptance criterion | Evidence to check |
+|---|---|
+| Single Ownership | Trace a real caller to the symbol that decides the rule. Check whether another site independently decides the same outcome. |
+| Single Choice | Locate the sole definition of a closed set or the discovery contract for an open set. Show how a second manual list could drift. |
+| Locality of Change | Rehearse one more variant. Identify the extension point and explain any production edit outside its responsibility. |
+| Open-Closed Principle | For a variant that fits the contract, verify the shared path works without new branches or edits to unrelated consumers. |
+
+**Guardrails against overdesign**
+
+- Allow one responsibility to span files. File counts cannot establish ownership.
+- Look for an existing implementation before extracting another abstraction. Reject speculative interfaces and forwarding layers with no behavior.
+- Preserve independent business constraints, boundary validation and test expectations. Check a failure that an unsafe merge would hide.
 
 ## Match verification to the claim
 
@@ -56,7 +73,7 @@ For repeated Python reviews, [index calls](references/evidence.md#index-python-c
 
 When a shared design or whiteboard is in scope, pass the JSON report to [Architecture Design](../architecture-design/SKILL.md) if available. Use `--refresh FILE` to update a local snapshot on stdout, keeping the original baseline intact. Check changed relationships against an actual caller and its failure case. In a parallel change, review the merged result against the common baseline so a dependency cycle or duplicated policy spanning two patches stays visible.
 
-For a new variant, [check Single Choice](references/evidence.md#check-single-choice). Locate the authoritative decision. Use `--deep` to compare `duplicates.choices` and `duplicates.functions` with callers and history. Report the concrete failure if one site lags behind. Show which production branches the next variant can avoid. Preserve independent validation and tests. Never use file count or a candidate match as a pass condition.
+For [Single Choice](references/evidence.md#check-single-choice), compare `--deep` results in `duplicates.choices` and `duplicates.functions` with callers and history. Apply the [four criteria](#primary-architecture-principle) to the decision behind a match. Report the failure a stale copy would cause or the independent contract that justifies keeping both sites. A candidate match alone cannot fail a review.
 
 For each candidate, name the domain term, its owner, the result consumers need, and the invariant behind that result. Sketch the current call path and the proposed shorter path. Mentally remove the module. If every caller would have to learn the same state transition, keep the operation together. If only a rename disappears, try a direct call. Check whether another supported implementation fits without changing unrelated callers.
 
