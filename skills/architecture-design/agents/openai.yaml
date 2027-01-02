@@ -1,4 +1,4 @@
 interface:
   display_name: "Architecture Design"
-  short_description: "Design and update editable architecture diagrams"
-  default_prompt: "Use $architecture-design to map this system, check its boundaries against the code, and update the affected diagrams."
+  short_description: "Choose the right scope from one operation to a system"
+  default_prompt: "Use $architecture-design to trace this change to its owner and consumers, choose the smallest useful view, and define how to verify it."

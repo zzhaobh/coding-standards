@@ -90,7 +90,9 @@ python3.12 -B "$REVIEW" --impact src/store/api.py:Checkout.submit --impact src/s
 python3.12 -B "$BOARD" "$work/calls.json" "$work/calls.drawio" --include 'src/store/*'
 ```
 
-The call view is the union of direct static callers and callees. A missing edge can be an unresolved binding. Check decorators, registrations, runtime selection and generated code. For one observed run, use a separate `--trace FILE --json` report and board. Trace IDs include recording locations and counts are local to that run. Compare untraced measurements separately.
+The call view combines the queried definitions. Direct Python calls, local Triton launches and registered callbacks have distinct verbs. A registration describes the binding contract. Execution may occur much later or never. Native C, C++, CUDA and HIP arrows say `may call` or `may launch`. Inspect `ambiguous` and `parse_errors` in the source report before drawing conclusions about missing edges. A compiler, dynamic registry or generated binding can reveal other targets. Use `--around 'src/reduce.cu:math::reduce'` for a qualified native definition.
+
+For one observed run, use a separate `--trace FILE --json` report and board. Each recorded device stream connects to the kernels it executed. Host calls and device work stay separate even when their time ranges overlap. Check profiler correlation IDs or application instrumentation before asserting a launch relationship. Trace IDs include recording locations and counts are local to that run. Compare untraced measurements separately. See [operator verification](../../engineering-review/references/evidence.md#verify-a-numerical-operation) for when to expand beyond the code view.
 
 ## Protect human edits
 

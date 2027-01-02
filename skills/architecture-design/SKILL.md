@@ -1,15 +1,23 @@
 ---
 name: architecture-design
-description: Design software boundaries, review a refactor against C4, or maintain editable draw.io, Mermaid and C4-PlantUML views as code changes. Use for system landscapes, component ownership, type and call paths, deployment, and design drift.
+description: Choose a design and verification scope for a software change, from one operator or API to a framework or distributed system. Review ownership, execution paths and refactors. Maintain C4, draw.io, Mermaid and C4-PlantUML views when useful.
 ---
 
 # Architecture Design
 
-Start with the decision the reader needs to make. Identify one real actor, entry point, outcome and failure. When a project already owns a model, board or notation, work within it. For a question, return the smallest useful view. For a requested edit, update only the affected artifacts.
+Start with the decision the reader needs to make. Identify one real caller, outcome and credible failure. Work within the project's existing model, board or notation. For a requested edit, update only the affected artifacts.
+
+## Choose the scope from the task
+
+Choose automatically. Start at the operation that can change the outcome. Ask who owns it, what it promises, what depends on it, how it behaves on failure, what it costs and which test could disprove the claim. Use the [examples across scales](references/c4.md#follow-the-effect-of-a-change) if the answer crosses a boundary.
+
+- For a local change, a formula, example or focused test often suffices. Skip a new diagram, abstraction or design document unless it helps resolve a question or the user requested it.
+- Trace outward while a consumer could observe different values, state, errors, timing or resource use. Follow indirect bindings and recovery when relevant. Stop at a verified unchanged contract. For a large design, follow one representative path inward to check that the proposed ownership works in code.
+- Choose the design detail and the reach of verification independently. A one-line ordering change can require restart evidence. A framework-wide rename can leave the runtime design intact. Reassess when the implementation or evidence changes. Explain a consequential scope decision in ordinary prose.
 
 ## Establish the boundary
 
-If the change crosses systems, start with the [system landscape walkthrough](references/c4.md#start-with-a-system-landscape). Identify the providers and consumers before assigning work. Use `--context SYSTEM` for a focused view. Stay local for an implementation-only edit.
+If the change crosses systems, use the [system landscape walkthrough](references/c4.md#start-with-a-system-landscape) to identify providers and consumers. Use `--context SYSTEM` for a focused view. A library consumed by several programs can stay a library in the design.
 
 For multiple views, reuse the project's model and derive the views from it. The [worked example](references/c4.md#verify-one-model-across-views) connects six views and a code-level check. Run the project's model validator, challenge the failure path and check what the renderer actually produced. Keep dependencies on optional modeling tools out of simple edits.
 
@@ -27,10 +35,10 @@ When multiple agents share the design, use the [collaboration workflow](referenc
 
 Use [board.py](scripts/board.py) and the [board workflow](references/boards.md) for editable draw.io files, Mermaid output, incremental refresh and read-only drift checks. Use [C4-PlantUML](references/boards.md#render-c4-plantuml-locally) for typed elements, boundaries and legends. The [example model](references/checkout.json) works with Python alone. For a user's existing shared canvas, use the available editor on the specified page. Read its latest revision, preserve notes and layout, and update by object ID. Keep source and private diagrams local unless sharing was authorized.
 
-Use [$engineering-review](../engineering-review/SKILL.md) when present to obtain source changes, Python imports, symbol relations and recorded calls. On other stacks, use existing compiler or project evidence. Compare the changed paths against the model's watches. Review incoming consumers and outgoing dependencies, including deleted paths. Keep unmatched paths visible. Update an upper-level view only when the contract, owner or runtime boundary actually changes.
+Use [$engineering-review](../engineering-review/SKILL.md) when present to check `scope`, imports, calls, registrations, native candidates and recorded execution. Verify inferred relationships with compiler, test or runtime evidence. Compare changed paths with the model's watches, including deletions. Keep unmatched paths visible. Update an upper-level view only when the contract, owner or runtime boundary actually changes.
 
 ## Verify the design
 
-1. Read each arrow as a sentence. Check the direction, evidence and protocol. Compare adjacent levels for missing or contradictory relationships. Render the result and inspect labels, crossings and legibility. Run the [review checks](references/c4.md#review-a-shared-design) and [follow the change through the affected views](references/c4.md#decide-what-to-refresh).
+1. When drawing, read each arrow as a sentence. Check the direction, evidence and protocol. Compare adjacent levels for missing or contradictory relationships. Render the result and inspect labels, crossings and legibility. Run the [review checks](references/c4.md#review-a-shared-design) and [follow the change through the affected views](references/c4.md#decide-what-to-refresh).
 2. Break the proposed contract mentally or in a focused test. Name the consumer that fails. Check success, error and recovery behavior, plus matched performance evidence for a hot path. A graph cannot prove coverage, throughput or safe deletion.
 3. Report the decision, affected views, source evidence, remaining uncertainty and next verification. For implementation planning, give each change an owner, affected contract, removal or migration step, and observable acceptance test. Avoid creating a new module for each diagram box.

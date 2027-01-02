@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zlib
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -24,12 +25,13 @@ from urllib.parse import unquote, urlsplit
 from architecture import Graph, Policy, compare_graphs, route
 from evidence import benchmark, coverage_delta, record_coverage, trace_summary
 from impact import duplicates, impact
+from native import DEVICE_SUFFIXES, NATIVE_SUFFIXES
 
-SOURCE_SUFFIXES = tuple(
+SOURCE_SUFFIXES = NATIVE_SUFFIXES + tuple(
     "." + ext
     for ext in (
         "py js jsx mjs cjs ts tsx mts cts vue svelte astro go rs java kt kts scala cs swift "
-        "c h cc cpp cxx hpp rb php lua sql sh bash dart ex exs clj"
+        "pyi rb php lua sql sh bash dart ex exs clj"
     ).split()
 )
 RULES = "E9,F,B006,B023,B904,C901,PLR0912,PLR0915"
@@ -42,10 +44,10 @@ def git(root: Path, *args: str, data: bytes | None = None) -> bytes:
     ).stdout
 
 
-def committed_files(root: Path, revision: str) -> dict[str, bytes]:
+def committed_files(root: Path, revision: str, suffixes) -> dict[str, bytes]:
     files = {}
     for entry in git(root, "ls-tree", "-r", "-z", revision).split(b"\0"):
-        if os.fsdecode(entry).endswith(SOURCE_SUFFIXES) and entry.startswith(b"100"):
+        if os.fsdecode(entry).endswith(suffixes) and entry.startswith(b"100"):
             header, path = entry.split(b"\t", 1)
             files[os.fsdecode(path)] = header.split()[2]
     return files
@@ -66,15 +68,15 @@ def read_blobs(root: Path, ids: dict[str, bytes], scope: set[str]) -> dict[str, 
     return files
 
 
-def visible_paths(root: Path) -> set[str]:
+def visible_paths(root: Path, suffixes) -> set[str]:
     paths = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    paths = {os.fsdecode(p) for p in paths.split(b"\0") if p and os.fsdecode(p).endswith(SOURCE_SUFFIXES)}
+    paths = {os.fsdecode(p) for p in paths.split(b"\0") if p and os.fsdecode(p).endswith(suffixes)}
     return {p for p in paths if not (root / p).is_symlink() and (root / p).is_file()}
 
 
-def snapshots(root: Path, revision: str, full: bool):
-    old = committed_files(root, revision)
-    current = visible_paths(root)
+def snapshots(root: Path, revision: str, full: bool, suffixes):
+    old = committed_files(root, revision, suffixes)
+    current = visible_paths(root, suffixes)
     scope = current | old.keys()
     if not full:
         diff = git(
@@ -243,22 +245,30 @@ def compare_findings(before: list[Finding], after: list[Finding]) -> dict:
     return delta
 
 
-def worktree(root: Path):
-    files = {p: (root / p).read_bytes() for p in sorted(visible_paths(root))}
+def worktree(root: Path, settings):
+    files = {p: (root / p).read_bytes() for p in sorted(visible_paths(root, tuple(settings["suffixes"])))}
     return files, {p: hashlib.sha256(content).hexdigest() for p, content in files.items()}
 
 
 def snapshot_changes(saved, settings, hashes):
     if saved["settings"] != settings:
         raise ValueError(
-            "snapshot mismatch: check the schema, worktree, policy, directories, Ruff and threshold"
+            "snapshot mismatch: check the schema, worktree, suffixes, policy, directories, Ruff and threshold"
         )
     old = saved["hashes"]
     return {k for k in old.keys() | hashes.keys() if old.get(k) != hashes.get(k)}
 
 
+def refresh_paths(sources, changed, entries):
+    # A script can give its helpers an import root, even if only the entry point changed.
+    folders = {p.rpartition("/")[0] for p in changed}
+    scripts = set(entries) | {p for p in changed if p.endswith(".py") and b"__main__" in sources[p]}
+    affected = folders & {p.rpartition("/")[0] for p in scripts}
+    return changed | {p for p in sources if p.endswith(".py") and p.rpartition("/")[0] in affected}
+
+
 def capture(root, settings, policy, refresh):
-    sources, hashes = worktree(root)
+    sources, hashes = worktree(root, settings)
     current = sources
     if refresh:
         saved = json.loads(refresh.read_bytes())
@@ -267,11 +277,13 @@ def capture(root, settings, policy, refresh):
             return saved
         # A new module can resolve an old import. Transitive policy checks also need all callers.
         if sources.keys() == saved["hashes"].keys() and not policy.boundary:
-            current = {p: sources[p] for p in sorted(changed)}
+            paths = refresh_paths(sources, changed, saved["entries"])
+            current = {p: sources[p] for p in sorted(paths)}
     graph, issues, _ = inspect((current, sources.keys()), settings["threshold"], policy)
     if current is not sources:
         graph.lines = saved["lines"] | graph.lines
         graph.cli.update(set(saved["entries"]) - current.keys())
+        graph.operators.update((p, links) for p, links in saved["operators"].items() if p not in current)
         graph.edges.update((a, b) for a, b in saved["edges"] if a not in current)
         graph.typing.update((a, b) for a, b in saved["typing"] if a not in current)
         issues.extend(Finding(**f) for f in saved["issues"] if f["path"] not in current)
@@ -281,21 +293,22 @@ def capture(root, settings, policy, refresh):
         "lines": graph.lines,
         "issues": [asdict(x) for x in sorted(issues, key=lambda f: (f.path, f.line, f.rule, f.message))],
         "entries": sorted(graph.cli),
+        "operators": graph.operators,
         "edges": sorted(graph.edges),
         "typing": sorted(graph.typing),
     }
 
 
 def since_capture(root, saved, settings, policy, full):
-    sources, hashes = worktree(root)
+    sources, hashes = worktree(root, settings)
     changed = sorted(snapshot_changes(saved, settings, hashes))
     scope = saved["hashes"].keys() | hashes.keys() if full else set(changed)
     old = Graph({}, set(), policy)
+    old.operators = {p: links for p, links in saved["operators"].items() if p in scope}
     old.lines = {p: n for p, n in saved["lines"].items() if p in scope}
-    if full:
-        old.edges = set(map(tuple, saved["edges"]))
-        old.typing = set(map(tuple, saved["typing"]))
-        old.cli = set(saved["entries"])
+    old.edges = {(a, b) for a, b in saved["edges"] if a in scope}
+    old.typing = {(a, b) for a, b in saved["typing"] if a in scope}
+    old.cli = set(saved["entries"]) & scope
     prior = [Finding(**f) for f in saved["issues"] if f["path"] in scope]
     current = {p: content for p, content in sources.items() if p in scope}
     return old, prior, (current, sources.keys()), changed
@@ -323,7 +336,7 @@ def hotspots(totals, recent, prior, current):
     ]
 
 
-def cochanges(root, focus, count, prior, current):
+def cochanges(root, focus, count, prior, current, suffixes):
     """Find frequently co-edited source paths. A large bulk change carries little signal."""
     log = git(
         root,
@@ -346,7 +359,7 @@ def cochanges(root, focus, count, prior, current):
         if not raw or len(names) > 30:
             continue
         included += 1
-        paths = sorted(os.fsdecode(p) for p in names if os.fsdecode(p).endswith(SOURCE_SUFFIXES))
+        paths = sorted(os.fsdecode(p) for p in names if os.fsdecode(p).endswith(suffixes))
         edits.append(paths)
         totals.update(paths)
         pairs.update((a, b) for a, b in combinations(paths, 2) if not focus or a in focus or b in focus)
@@ -371,7 +384,8 @@ def review_settings(root, args):
     overrides = {key: folder for key, folder in folders.items() if folder}
     policy = Policy(**(tomllib.loads(config.decode()) | overrides))
     settings = {
-        "schema": 3,
+        "schema": 4,
+        "suffixes": sorted(set(SOURCE_SUFFIXES).union(args.source_suffix)),
         "folders": overrides,
         "ruff": version,
         "threshold": args.max_complexity,
@@ -380,6 +394,53 @@ def review_settings(root, args):
         "checkout": hashlib.sha256(os.fsencode(root)).hexdigest(),
     }
     return policy, settings
+
+
+def binding_changes(old, new):
+    def links(graph):
+        return {
+            (path, row["source"], row["relation"], row["target"])
+            for path, rows in graph.operators.items()
+            for row in rows
+        }
+
+    before, after = links(old), links(new)
+    return {"added": sorted(after - before), "removed": sorted(before - after)}
+
+
+def review_scope(report, old, new):
+    """Suggest evidence for the effects in view. A dependency is a lead, never a release gate."""
+    targets = report.get("impact", [])
+    changed = set(report["changed"])
+    focus = changed | {item["definition"].rsplit(":", 1)[0] for item in targets}
+    before, after = old.edges - old.typing, new.edges - new.typing
+    consumers = {a for a, b in before | after if b in changed}
+    dependencies = {b for a, b in before | after if a in changed}
+    for item in targets:
+        dependencies.update(c["path"] for c in item["callees"])
+        consumers.update(
+            c["path"] for c in item["callers"] if c["path"] != item["definition"].rsplit(":", 1)[0]
+        )
+    operators = {
+        p
+        for p in focus | dependencies
+        if p.endswith(DEVICE_SUFFIXES) or p in old.operators or p in new.operators
+    }
+    checks = {}
+    if focus:
+        checks["behavior"] = "Check the affected outcome and a failing input at the closest real caller."
+    if operators:
+        checks["operator"] = (
+            "Check reference results, supported layouts, applicable gradients and device dispatch."
+        )
+    if consumers:
+        checks["consumer"] = "Inspect dependent contracts. Exercise a consumer if its behavior can change."
+    graph = report.get("graph", {})
+    if "bindings" in report or graph.get("route") or (graph and before != after):
+        checks["boundary"] = (
+            "Trace ownership and failure across the affected path. Verify changed bindings."
+        )
+    return {"checks": checks, "operators": sorted(operators), "consumers": sorted(consumers)}
 
 
 def review(root, args):
@@ -404,7 +465,7 @@ def review(root, args):
         revision = (
             git(root, "rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
         )
-        before, after = snapshots(root, revision, args.full)
+        before, after = snapshots(root, revision, args.full, tuple(settings["suffixes"]))
         changed = sorted(
             p for p in before[0].keys() | after[0].keys() if before[0].get(p) != after[0].get(p)
         )
@@ -435,13 +496,19 @@ def review(root, args):
         "boundaries": [asdict(f) for f in current if f.rule in boundary_codes],
     }
     if args.history:
-        report["history"] = cochanges(root, set(changed), args.history, prior, current)
+        report["history"] = cochanges(
+            root, set(changed), args.history, prior, current, tuple(settings["suffixes"])
+        )
     if args.full and report["python_files"] != [0, 0]:
         report["graph"] = compare_graphs(old, new, set(changed), policy)
     if (args.policy or args.route or args.acceptance_dir or args.scripts_dir) and "graph" not in report:
         raise ValueError("Python import checks need Python files")
     if args.route:
         report["graph"]["route"] = route(new, *args.route)
+    bindings = binding_changes(old, new)
+    if any(bindings.values()):
+        report["bindings"] = bindings
+    report["scope"] = review_scope(report, old, new)
     return report
 
 
@@ -478,8 +545,15 @@ def run(args):
         report["coverage"] = coverage_delta(root, *args.coverage)
     if args.trace:
         report["trace"] = trace_summary(root, args.trace)
+        if report["trace"].get("kernels"):
+            report["scope"]["checks"]["operator"] = (
+                "Confirm device execution and compare outputs against a reference."
+            )
     if args.benchmark:
         report["benchmark"] = benchmark(*args.benchmark, args.tolerance)
+        report["scope"]["checks"]["cost"] = (
+            "Verify the same useful result and workload before comparing cost."
+        )
     return report
 
 
@@ -508,7 +582,10 @@ def summarize(report: dict):
     for pick in report.get("candidates", [])[:5]:
         print("Review", pick["path"], " ".join(f"{k}={v}" for k, v in pick.items() if k != "path"))
     summarize_evidence(report)
+    summarize_impact(report)
     summarize_measurements(report)
+    for signal, check in report["scope"]["checks"].items():
+        print("Consider", signal, "|", check)
     print("Use --json for all findings and paths.")
 
 
@@ -539,8 +616,30 @@ def summarize_evidence(report):
         print("Duplicate candidates", report["duplicates"]["counts"])
         for pair in report["duplicates"]["pairs"][:5]:
             print(pair["kind"], *[f"{s['name']}:{s['start']}" for s in pair["spans"]])
+
+
+def summarize_impact(report):
+    for change, bindings in report.get("bindings", {}).items():
+        for path, owner, relation, target in bindings[:10]:
+            print("Binding", change, path, owner, relation, target)
     for item in report.get("impact", []):
-        print("Impact", item["name"], len(item["callers"]), "callers", len(item["tests"]), "test files")
+        print(
+            "Impact",
+            item["qualified"],
+            len(item["callers"]),
+            "caller candidates",
+            len(item["tests"]),
+            "test files",
+        )
+        if item.get("evidence") == "syntax":
+            print(
+                "Native candidates only | ambiguous sites",
+                len(item["ambiguous"]),
+                "| partial files",
+                len(item["parse_errors"]),
+            )
+        for link in item.get("bindings", []):
+            print(link["source"], link["relation"], link["target"], "at line", link["line"])
 
 
 def summarize_measurements(report):
@@ -552,6 +651,8 @@ def summarize_measurements(report):
     if "trace" in report:
         trace = report["trace"]
         print("Traced Python calls", trace["calls"], "edges", len(trace["edges"]))
+        if "kernels" in trace:
+            print("Recorded device kernel time (μs, union per device)", trace["device_active_us"])
         for row in trace["functions"][:5]:
             print(row["function"], row["calls"], "calls", round(row["inclusive_us"]), "μs inclusive")
     for metric, change in report.get("benchmark", {}).items():
@@ -592,7 +693,14 @@ def parse_args():
         action="append",
         default=[],
         metavar="FILE:LINE_OR_QUALNAME",
-        help="Find callers, callees, references and tests by definition line or qualified Python name",
+        help="Inspect Python calls and bindings or C/C++/CUDA/HIP candidates by definition line or name",
+    )
+    parser.add_argument(
+        "--source-suffix",
+        action="append",
+        default=[],
+        metavar=".EXT",
+        help="Include another source suffix in comparisons, snapshots and history. Repeat as needed.",
     )
     parser.add_argument("--policy", type=Path, help="Project Python import boundaries (TOML)")
     parser.add_argument(
@@ -627,7 +735,11 @@ def parse_args():
         metavar=("BEFORE", "AFTER"),
         help="Compare local SARIF 2.1.0 reports from a project linter",
     )
-    parser.add_argument("--trace", type=Path, help="Summarize an existing VizTracer JSON file")
+    parser.add_argument(
+        "--trace",
+        type=Path,
+        help="Summarize VizTracer calls or Kineto kernels in a local Chrome trace (.json or .json.gz)",
+    )
     parser.add_argument(
         "--benchmark",
         type=Path,
@@ -640,6 +752,8 @@ def parse_args():
     )
     parser.add_argument("--json", action="store_true", help="Print complete machine-readable deltas")
     args = parser.parse_args()
+    if any(not re.fullmatch(r"\.[\w][\w+.-]*", ext) for ext in args.source_suffix):
+        parser.error("use a literal source suffix such as .proto")
     args.snapshot = args.snapshot or args.refresh is not None
     recording = args.record_coverage is not None
     if recording and len(args.record_coverage) < 2:
@@ -669,6 +783,7 @@ def main() -> int:
     try:
         report = run(args)
     except (
+        EOFError,
         ImportError,
         OSError,
         subprocess.SubprocessError,
@@ -679,6 +794,7 @@ def main() -> int:
         AttributeError,
         KeyError,
         TypeError,
+        zlib.error,
     ) as error:
         print(f"Review incomplete: {error}", file=sys.stderr)
         return 2

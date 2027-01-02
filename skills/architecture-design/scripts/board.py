@@ -48,11 +48,14 @@ def calls(report):
         return key
 
     for item in report["impact"]:
-        here = symbol(item["definition"].rsplit(":", 1)[0], item["qualified"])
+        path = item["definition"].rsplit(":", 1)[0]
+        here = symbol(path, item["qualified"])
         for site in item["callers"]:
-            edges.add((symbol(site["path"], site["qualified"]), "calls", here))
+            edges.add((symbol(site["path"], site["qualified"]), site.get("relation", "calls"), here))
         for site in item["callees"]:
-            edges.add((here, "calls", symbol(site["path"], site["qualified"])))
+            edges.add((here, site.get("relation", "calls"), symbol(site["path"], site["qualified"])))
+        for link in item.get("bindings", []):
+            edges.add((symbol(path, link["source"]), link["relation"], symbol(path, link["target"])))
     return nodes, edges
 
 
@@ -78,11 +81,16 @@ def evidence(data):
     if "impact" in data and "trace" in data:
         raise ValueError("Use separate reports for static calls and observed behavior")
     if "impact" in data:
-        return "Static Python calls", *calls(data)
+        return "Static calls and bindings", *calls(data)
     if "trace" in data:
         trace = data["trace"]
         nodes = {f["function"]: f["function"] for f in trace["functions"]}
         edges = {(e["caller"], f"observed ×{e['calls']}", e["callee"]) for e in trace["edges"]}
+        for kernel in trace.get("kernels", []):
+            stream = f"device {kernel['device']} stream {kernel['stream']}"
+            key = f"kernel:{kernel['name']}"
+            nodes[stream], nodes[key] = stream, kernel["name"]
+            edges.add((stream, f"ran ×{kernel['calls']}", key))
         return "Observed calls in one recording", nodes, edges
     if not isinstance(data.get("nodes"), dict) or not isinstance(data.get("edges"), list):
         raise ValueError("Use a model, a review snapshot, or a JSON report with --impact or --trace")

@@ -3,20 +3,34 @@
 [![Check skills](https://github.com/zzhaobh/coding-standards/actions/workflows/review.yml/badge.svg)](https://github.com/zzhaobh/coding-standards/actions/workflows/review.yml)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-Two skills help developers and coding agents design a change, trace its impact, and verify the result in a library, service, command-line tool or mixed-language repository.
+Two skills help developers and coding agents decide what a change affects and how to verify it, from a single operation to a distributed framework.
 
 | Skill | Use it to |
 | --- | --- |
-| [`$architecture-design`](skills/architecture-design/SKILL.md) | Choose a [C4 view](skills/architecture-design/references/c4.md), maintain an [editable board](skills/architecture-design/references/boards.md), and [coordinate agents](skills/architecture-design/references/collaboration.md) around shared contracts. |
+| [`$architecture-design`](skills/architecture-design/SKILL.md) | Locate the decision and its owner. Choose a code example or [C4 view](skills/architecture-design/references/c4.md), maintain an [editable board](skills/architecture-design/references/boards.md), and [coordinate agents](skills/architecture-design/references/collaboration.md) around shared contracts. |
 | [`$engineering-review`](skills/engineering-review/SKILL.md) | Follow a decision from a real caller to an observable effect. Compare changes, test the contract, and check performance with project evidence. |
 
 The local CLI compares Git revisions, finds duplicate code and co-changes, reads reports from other linters, and compares performance measurements. It also includes Python import, complexity, call, and coverage analysis. Each project maintains its own rules and examples.
+
+## Choose the scope from the change
+
+Give the agent the outcome you need. It starts at the decision that can change that outcome and follows the effect until it reaches a verified unchanged contract. A local implementation and a broad verification can make sense together.
+
+| Task | Design evidence | What could catch a mistake? |
+| --- | --- | --- |
+| Fix a boundary condition in a parser | One example at the public entry point | The smallest failing input and a neighboring valid input |
+| Optimize a reduction | Formula, input layout, dispatch and backward binding | Independent values and gradients, actual device selection and matched timing |
+| Change a shared framework hook | Existing owner, real callers and binding order | Default behavior, a second consumer or a rejection, and the actual entry point |
+| Move a commit across workers | State transitions, ownership and the affected deployment | Failure before and after commit, recovery, and useful throughput at the claimed scale |
+
+The [design guide](skills/architecture-design/references/c4.md#follow-the-effect-of-a-change) explains how to move between these questions. [Review suggestions](skills/engineering-review/references/evidence.md#interpret-the-suggested-scope) use available source and runtime evidence. No score, file count, diagram quota or fixed progression determines acceptance. Reuse the existing implementation, checks and documentation when they answer the question.
 
 ## What you can check
 
 | Question | CLI | Implementation and evidence |
 | --- | --- | --- |
 | What changed across languages? | `--base REF`, `--snapshot`, `--since FILE` | [Git and source snapshots](skills/engineering-review/references/evidence.md#choose-a-baseline) cover supported source paths, including staged, unstaged, and untracked files. |
+| Which checks are relevant? | `--json`, `--source-suffix .proto` | Inspect `scope.checks`, affected operator paths and candidate consumers. Include additional project sources when needed. |
 | Which design decisions need review? | `board.py MODEL --affected-by REPORT` | Match changed paths to stable IDs and report unmapped files. Keep actual and proposed behavior separate. |
 | Does a whiteboard reflect current evidence? | `--refresh SNAPSHOT`, `board.py INPUT VIEW.drawio --check` | Update a review snapshot, then compare editable shapes and relationships without writing. [Generate Mermaid](skills/architecture-design/references/boards.md) from the same evidence. |
 | Did the project's linter find a new problem? | `--sarif OLD NEW` | [SARIF 2.1.0](skills/engineering-review/references/evidence.md#compare-linter-reports) compares findings and severity across local reports from the same tools. |
@@ -24,11 +38,12 @@ The local CLI compares Git revisions, finds duplicate code and co-changes, reads
 | Did a helper hide a forbidden Python import? | `--policy FILE`, `--route A.py B.py` | [Grimp and Python AST](skills/engineering-review/scripts/architecture.py) follow indirect imports, including local imports, and report the shortest path. |
 | Where are the Python cycles and thin wrappers? | `--full` | Inspect strongly connected components, candidate edges to break cycles, and functions that simply forward their arguments. |
 | Which implementations might be duplicates? | `--deep` | [jscpd](skills/engineering-review/scripts/impact.py) locates exact, renamed, and similar code. The review combines clone spans, forwarding functions, policy findings, and history by file. |
-| Who depends on a Python symbol? | `--impact FILE:LINE` or `--impact FILE:Class.method` | [basedpyright](skills/engineering-review/scripts/impact.py) finds callers, callees, references, and test files in one language server session. |
+| Who depends on a Python symbol? | `--impact FILE:LINE` or `--impact FILE:Class.method` | [basedpyright](skills/engineering-review/scripts/impact.py) finds callers, callees, references and tests. [Python AST](skills/engineering-review/scripts/architecture.py) adds local Triton launches and registered autograd callbacks. |
+| What might launch a native kernel? | `--impact src/reduce.cu:math::reduce` | [Tree-sitter](skills/engineering-review/scripts/native.py) finds C, C++, CUDA and HIP candidates. Check ambiguous sites and partial parses with the project compiler. |
 | Which files change together? | `--history 300` | Find files edited together across languages. For Python, check complexity and edit frequency together. |
 | Can a recurring mistake become a rule? | `--policy FILE` | [ast-grep](skills/engineering-review/references/evidence.md#structural-rules) checks structural patterns and verifies a failing and a passing example before scanning. |
 | Did a Python test migration lose coverage? | `--record-coverage`, `--coverage OLD NEW` | [coverage.py](skills/engineering-review/scripts/evidence.py) compares executed lines and branch pairs on identical production sources. |
-| What Python calls actually ran? | `--trace TRACE.json` | [VizTracer](skills/engineering-review/scripts/evidence.py) provides observed call counts, nested paths by thread, and inclusive durations. |
+| What actually ran? | `--trace TRACE.json` | [Trace analysis](skills/engineering-review/scripts/evidence.py) separates VizTracer calls from Kineto device kernels and accounts for overlapping streams. |
 | Did performance regress? | `--benchmark OLD NEW` | [Compare matched workloads](skills/engineering-review/references/evidence.md#compare-performance) using your own metrics, such as p95 latency, rows per second, memory, or build time. |
 
 For an unfamiliar codebase, start with the project's own test and lint commands. See [language and tool coverage](skills/engineering-review/references/evidence.md#language-and-tool-coverage) before interpreting a clean result.
@@ -63,7 +78,7 @@ for skill in engineering-review architecture-design; do
 done
 ```
 
-In a new shell, activate the environment and restore the exports above. For coverage runs, use a Python environment that also has your target project's test dependencies.
+In a new shell, activate the environment and restore the exports above. For coverage runs, use a Python environment that also has your target project's test dependencies. When upgrading, refresh the pinned dependencies and capture a new baseline for snapshot schema 4. Only native impact queries load the CUDA grammar. They work without a GPU or compiler.
 
 ## Try the architecture workflow
 
@@ -116,6 +131,10 @@ rm -f -- "$before"
 ```
 
 ### Example reviews
+
+> $engineering-review Check the new reduction. Follow the forward and backward implementations, compare against the reference, and distinguish kernel timing from the cost seen by the caller.
+
+> $architecture-design The worker now confirms progress before persistence. Find the first observable failure on restart and update only the affected design decisions.
 
 > $engineering-review Review the TypeScript client and Go API together. Which callers depend on the old error response? Compare the linter reports and check the failure path.
 

@@ -4,7 +4,7 @@ Use when agents already collaborate or the user authorizes delegation. Keep the 
 
 ## Prepare once
 
-The lead reads the current implementation, records the base revision and any relevant local edits, and identifies the invariant at risk. Share a link to the exact model revision, a small neighborhood of stable IDs, a real request and the command that reproduces it. Reuse an existing test or API definition as the contract whenever possible.
+The lead reads the current implementation, records the base revision and any relevant local edits, and identifies the invariant at risk. Share one reproducer and its expected outcome. If a shared model exists, link the relevant revision and stable IDs. Reuse an existing test or API definition as the contract whenever possible. Assign work by decisions that can change independently. Keep a self-contained fix with one owner.
 
 - Name one writer for the model and each shared artifact, including public types, fixtures, migrations and diagrams. Multiple readers can inspect the same files. In a shared checkout, split overlapping edits by ownership or serialize them. In separate checkouts, identify the base and patch for each handoff.
 - Assign a change by responsibility and observable outcome. A useful assignment includes owned paths, the interface that must hold, affected callers, a failure case, and a way to verify it. Keep the number of agents proportional to independent work. A diagram box does not require a new agent, module or abstraction.

@@ -1,4 +1,4 @@
 interface:
   display_name: "Engineering Review"
-  short_description: "Review code, dependencies, tests, and performance"
-  default_prompt: "Use $engineering-review to review this change. Trace new risks to real callers and show how to reproduce each one."
+  short_description: "Match code, test and performance checks to the risk"
+  default_prompt: "Use $engineering-review to follow the affected behavior, select checks that can expose a regression, and separate measured results from open questions."

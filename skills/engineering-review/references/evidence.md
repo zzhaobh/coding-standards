@@ -11,11 +11,27 @@ The agent follows the target project's contribution guide, CI checks, and public
 | Reports from any language | Changes in linter findings and severity | Two [local SARIF reports](#compare-linter-reports) from the same toolchain |
 | Any workload | Throughput, latency, resource costs, or other numeric metrics | Two [matching measurement files](#compare-performance) |
 | Python files | Complexity, import paths, forwarding functions, cycles, and structural rules | Ruff, Python AST, Grimp for the graph and ast-grep for structural rules |
-| Python definitions and execution | Symbol references, test coverage, recorded function calls | basedpyright, coverage.py and VizTracer as needed |
+| Python definitions and execution | Symbol references, local operator bindings, test coverage, recorded function calls | Python AST, basedpyright, coverage.py and VizTracer as needed |
+| C, C++, CUDA and HIP | Syntactic callers, callees, template launches and ambiguous targets | `--impact` uses the pinned Tree-sitter CUDA grammar. Check against the project build. |
+| Device work | Recorded kernels grouped by device and stream, overlapping intervals merged per device | `--trace` with a single host's Kineto Chrome trace |
 
-[Source discovery](../scripts/review.py) includes `py`, `js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`, `vue`, `svelte`, `astro`, `go`, `rs`, `java`, `kt`, `kts`, `scala`, `cs`, `swift`, `c`, `h`, `cc`, `cpp`, `cxx`, `hpp`, `rb`, `php`, `lua`, `sql`, `sh`, `bash`, `dart`, `ex`, `exs` and `clj`. Check other files, generated code, manifests and configuration with `git diff` and the repository's tools. SARIF findings can refer to any local source path.
+[Source discovery](../scripts/review.py) includes `py`, `pyi`, `js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`, `vue`, `svelte`, `astro`, `go`, `rs`, `java`, `kt`, `kts`, `scala`, `cs`, `swift`, `c`, `h`, `cc`, `cpp`, `cxx`, `hh`, `hpp`, `hxx`, `cu`, `cuh`, `hip`, `hiph`, `rb`, `php`, `lua`, `sql`, `sh`, `bash`, `dart`, `ex`, `exs` and `clj`. Repeat `--source-suffix .proto` or similar for project-specific text sources. This extends discovery, hashing, comparisons and history. Semantic analysis still needs a supported parser or a project tool. Inspect generated code, manifests and other inputs separately. SARIF findings can refer to any local source path.
 
 `files` and `lines` count all supported sources in scope. `python_files` reports the subset with native Python analysis. The import graph covers only this subset and is omitted in a project without Python. For a web client and service, check the shared request schema and run both native test suites. A Python import graph cannot establish compatibility across an HTTP boundary.
+
+## Interpret the suggested scope
+
+The CLI reads evidence. The agent reads the task and decides which claims to verify. `scope.checks` offers independent suggestions. They have no effect on the exit code. Use the smallest check that would fail for the defect in question, then follow any consequence it cannot rule out.
+
+| Evidence in this run | What to inspect |
+| --- | --- |
+| A changed source or queried symbol | `behavior` starts with one outcome and a counterexample. A comment-only edit may need only inspection. |
+| `scope.operators` lists device files or local operator definitions in the selection and its visible direct dependencies | `operator` suggests a reference comparison. Confirm whether the edited operation actually affects computation, binding or dispatch. Recorded device kernels also suggest this check. |
+| `scope.consumers` lists runtime importers of changed files or cross-file callers of queried symbols | `consumer` suggests checking the contract they use. Importers can include unrelated functions. A changed-only scan can miss unchanged consumers. Use `--impact` for a definition or `--full` to include unchanged importers. |
+| A full graph reports a runtime import change, a local binding changed, or a requested route was found | `boundary` suggests checking the affected decision and failure path. Confirm who owns the contract before moving code or updating a diagram. |
+| Matched benchmark input | `cost` asks whether the measurement covers the actual result promised to users. |
+
+These signals can coexist. A single changed return value can break an external contract without causing any graph change. Read published interfaces, state formats, worker configuration and callers outside the checkout when relevant. An empty list gives no assurance about code outside the scan. See [design examples across scales](../../architecture-design/references/c4.md#follow-the-effect-of-a-change).
 
 ## Choose a baseline
 
@@ -43,7 +59,7 @@ The analyzer matches findings by file, rule, lexical scope, and message, pairing
 | 15 to 12 | `improved` | `0` |
 | 12 to 9 | `removed` | `0` |
 
-A rename or move can appear as removal and addition. Inspect the new location before counting a fix. Graph growth and historical co-changes do not affect the exit code. Exit `2` indicates an incomplete review. The current snapshot schema is 3. Take a new snapshot when upgrading from a Python-only snapshot or changing the policy or directory options.
+A rename or move can appear as removal and addition. Inspect the new location before counting a fix. Graph growth and historical co-changes do not affect the exit code. Exit `2` indicates an incomplete review. Snapshot schema 4 records the suffix set and local operator bindings. Capture a fresh baseline after upgrading from schema 3. Keep suffixes and project settings consistent through `--refresh` and `--since`.
 
 ## Compare linter reports
 
@@ -68,7 +84,7 @@ Each node is a Python file. An edge points from the importer to the imported fil
 - `excluding_types` drops edges seen only in the positive branch of `if TYPE_CHECKING` or `if typing.TYPE_CHECKING`. It covers the production directory when configured and otherwise the repository.
 - `cycles_on_added_edges` shows up to five return paths for newly added edges after excluding type-only imports. A new edge can join modules already in a cycle.
 
-The parser recognizes relative imports, imports inside functions, and literal absolute names in `importlib.import_module` and `__import__`. It resolves modules from the repository root and supports a conventional `src/` tree when `src/__init__.py` is absent. For scripts with an `if __name__ == "__main__"` guard, it also checks the script directory for unresolved imports.
+The parser recognizes relative imports, imports inside functions, and literal absolute names in `importlib.import_module` and `__import__`. It resolves modules from the repository root and supports a conventional `src/` tree when `src/__init__.py` is absent. For scripts with an `if __name__ == "__main__"` guard, the script directory can resolve a missing import. This search continues through reachable sibling helpers. An unrelated file in that directory does not inherit the search path.
 
 Static resolution has limits. Inspect re-exports, multiple source roots, platform checks, aliases, runtime injection, attribute access, test doubles, and subprocess calls separately. Confirm a real caller before deleting code.
 
@@ -117,9 +133,23 @@ python -B "$REVIEW" --impact src/store/service.py:42 --json
 - `duplicates` reports the files analyzed by jscpd and pairs of source spans. The scan uses 60 tokens, six lines, identifier normalization, up to two gap lines, and structural similarity for eligible functions. Some files are too small or excluded by the detector. No source fragments are copied into the final report.
 - `graph.forwarders` lists undecorated functions returning a single call with unchanged positional arguments and the file's runtime importer count. Check whether the name expresses a useful domain contract. `graph.cycle_breakers` contains Grimp's proposed edges for the runtime graph. These edges may not be safe or minimal to remove.
 - `history.hotspots` ranks files by edits times the highest reported C901 complexity. The newer half of eligible commits supplies `recent`, the rest supply `older`. A missing `previous` means no prior above-threshold value for that path.
-- `impact` accepts a definition line or an unambiguous qualified name such as `src/store/api.py:Checkout.submit`. Repeat the flag for multiple queries. The session keeps each requested document open throughout the batch so querying a caller first does not hide it from later queries. The resolved `definition` retains the line. Results add `qualified` for owners and sites, and callers distinguish the definition `line` from call-site `lines`. Generated code, custom source paths, dependencies, and dynamic dispatch may affect resolution. Test references are candidates for a run. Verify them on the project environment.
+- `--impact` accepts a definition line or an unambiguous qualified name such as `src/store/api.py:Checkout.submit`. Repeat it for related symbols. Python documents stay open throughout the batch. The resolved `definition` retains the line. Results include `qualified` names and distinguish the caller definition `line` from call-site `lines`. Dynamic dispatch may be absent. Test references are candidates for a run.
+- Python `impact[].bindings` records explicit local relationships incident to a queried symbol. The AST recognizes top-level `@triton.jit` kernels invoked with a grid, direct or wrapped in `torch.library.wrap_triton`, and `register_autograd` callbacks on local `triton_op` or `custom_op` definitions. Each entry includes the source, relation, target and line. Check imported kernels, shadowed names, factories and computed registrations manually. A backward registration establishes a callback to verify when gradients are requested. Ordinary direct calls remain separate.
+- When the wiring changes, top-level `bindings.added` and `bindings.removed` compare `[path, source, relation, target]` even without an impact query. Reordering or repeating the same relationship can leave this set unchanged. Check call counts and ordering with runtime evidence.
+- For C, C++, CUDA or HIP, try `--impact src/reduce.cu:math::reduce` or `--impact src/reduce.cuh:42`. Tree-sitter parses isolated sources, including templates, `<<<...>>>` and simple `hipLaunchKernelGGL` sites. Native results carry `evidence: syntax`. The verbs `may call` and `may launch` mark possible matches. References cover matched call sites. `ambiguous` preserves competing matches without inventing edges. `parse_errors` identifies files with partial parsing, including recovered annotation macros. Confirm overloads, aliases, build flags, generated code and host bindings with the compiler or a trusted trace. No preprocessor or build command runs.
 
-For a maintained [architecture board](../../architecture-design/references/boards.md), `--refresh OLD.json > NEXT.json` updates a local snapshot from the same checkout and settings. Hashes are recomputed. With stable membership and no transitive boundary policy, the analyzer replaces the changed files' outgoing edges, entry points, line counts and findings. A membership change or transitive rule triggers a full analysis when sources change. Use a fresh snapshot after changing the analyzer. Keep the original baseline for `--since`. The update is independent of call queries, which require fresh language-server evidence.
+For a maintained [architecture board](../../architecture-design/references/boards.md), `--refresh OLD.json > NEXT.json` updates a local snapshot from the same checkout and settings. Hashes are recomputed. With stable membership and no transitive boundary policy, the analyzer replaces the changed files' outgoing edges, local bindings, entry points, line counts and findings. In a touched script directory it rechecks Python siblings because the entry point can change their import resolution. A membership change or transitive rule triggers a full analysis when sources change. Use a fresh snapshot after changing the analyzer. Keep the original baseline for `--since`. Rerun impact queries to refresh symbol evidence.
+
+## Verify a numerical operation
+
+Start with the mathematical result, its callers and the input restrictions. Use the project's existing test harness. Choose examples that can distinguish the proposed implementation from a plausible defect. For an operation without numerical output, use its observable invariant instead.
+
+1. **Choose an independent oracle.** For a weighted reduction, compare against a simple sum or trusted contraction. Include an uneven tail, a shared or sliced input and an empty case if supported. Check shape, dtype, device, mutation, aliasing and the documented treatment of invalid inputs where relevant. Derive tolerances from the accumulation precision and the project's error budget.
+2. **Check derivatives when promised.** Compare each input gradient with the reference using the same upstream gradient. Check the owners of broadcast views. Use [gradcheck](https://docs.pytorch.org/docs/2.16/generated/torch.autograd.gradcheck.gradcheck.html) on suitable differentiable inputs. For a restricted precision or overlapping layout, compare with an independent higher-precision implementation where feasible. [opcheck](https://docs.pytorch.org/docs/2.16/library.html#torch.library.opcheck) checks library registration and integration. It leaves numerical correctness to the reference and derivative tests.
+3. **Trace the real selection.** Inspect eligibility, default behavior, dispatch and [registered backward execution](https://docs.pytorch.org/tutorials/recipes/torch_compile_user_defined_triton_kernel_tutorial.html). Verify the chosen callable on the worker before claiming it ran. Exercise compilation, recomputation, an unsupported layout or checkpoint restore only if affected. A CPU oracle can validate the reference and error handling. Retain a separate device check for device-only behavior.
+4. **Measure the promised outcome.** Warm up compilation and allocation. For asynchronous work use [device events or synchronization](https://docs.pytorch.org/docs/2.16/notes/cuda.html#asynchronous-execution) at the measurement boundaries. Cover all relevant streams. Compare matching shapes, layouts, precision, runtime versions and hardware. For a workflow claim also compare the same useful output, elapsed work and peak memory through the normal entry point. Avoid adding synchronization to the production loop.
+
+A change to the reduction formula may end at the reference test. Moving a backward registration requires a gradient through the consumer. Moving the operation across a worker boundary can change communication, retry behavior and end-to-end cost. Keep those claims separate.
 
 ## Measure a change
 
@@ -143,7 +173,9 @@ python -m viztracer -o "$trace" --include_files "$(pwd -P)/src/store" -- tests/r
 python -B "$REVIEW" --trace "$trace" --json
 ```
 
-Keep captures local and remove them after use. The trace itself may contain sensitive data.
+For a device run, supply a single local [Kineto Chrome export](https://docs.pytorch.org/docs/2.16/profiler.html#torch.profiler.profile.export_chrome_trace) to the same `--trace` option. Both `.json` and `.json.gz` work. The reader accepts complete `X` events with `cat=kernel`, a name, numeric `args.device` and `args.stream` IDs, a timestamp and duration in microseconds. It excludes launch API events from device work. `trace.kernels` sums calls and durations per device, stream and name. `trace.device_active_us` merges overlapping kernel intervals on each device. Two four-microsecond kernels overlapping for two microseconds have eight microseconds of summed work and six of observed device time.
+
+Keep one host and consistent device IDs per trace. The interval union omits gaps, unrecorded work and transfers. It cannot establish occupancy, end-to-end latency or which host function launched a kernel. Inspect profiler correlations separately. A kernel-only recording has zero Python calls. Keep captures local and remove them after use. Names and traces may contain sensitive data.
 
 ## Compare performance
 

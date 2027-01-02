@@ -1,5 +1,6 @@
 """Run the installed entry point against disposable repositories containing synthetic projects."""
 
+import gzip
 import json
 import os
 import subprocess
@@ -179,6 +180,33 @@ class ReviewTest(unittest.TestCase):
             ],
         )
 
+    def test_script_import_roots_follow_reachable_helpers_and_expire_on_refresh(self):
+        entry = "from helper import run\nif __name__ == '__main__':\n    run()\n"
+        self.write("cli/task.py", entry)
+        self.write("cli/helper.py", "from compute import step\ndef run(): return step()\n")
+        self.write("cli/compute.py", "def step(): return 3\n")
+        self.write("cli/unrelated.py", "from compute import step as step\n")
+        self.commit()
+        snap = self.review("--snapshot")
+        base = self.write("before.json", json.dumps(snap))
+        self.assertEqual(
+            snap["edges"], [["cli/helper.py", "cli/compute.py"], ["cli/task.py", "cli/helper.py"]]
+        )
+        route = self.review("--route", "cli/task.py", "cli/compute.py")["graph"]["route"]
+        self.assertEqual(route, ["cli/task.py", "cli/helper.py", "cli/compute.py"])
+        self.write("cli/helper.py", "from compute import step\ndef run(): return 2 * step()\n")
+        self.assertEqual(self.review("--refresh", base), self.review("--snapshot"))
+        self.assertEqual(self.review("--since", base)["scope"], self.review()["scope"])
+        self.write("cli/task.py", "print(1)\n")
+        removed = self.review("--refresh", base)
+        self.assertEqual(removed["edges"], [])
+        self.assertEqual(removed, self.review("--snapshot"))
+        self.write("cli/task.py", entry)
+        self.assertEqual(
+            self.review("--refresh", self.write("none.json", json.dumps(removed))),
+            self.review("--snapshot"),
+        )
+
     def test_moved_support_code_counted_once(self):
         folder = "checks/scenarios/"
         old = self.write(folder + "support.py", "v = 7\n")
@@ -344,6 +372,134 @@ valid="isinstance(x, Layout)"
         self.assertEqual(report["graph"]["added"], [["a.py", "obsolete.py"]])
         self.review("--route", "a.py", "api/search.go", expected=2)
 
+    def test_scope_follows_contract_evidence_without_a_size_threshold(self):
+        self.write("local.py", "def change(): return 1\n" + "# unrelated\n" * 1000)
+        self.assertEqual(set(self.review()["scope"]["checks"]), {"behavior"})
+        self.write("use.py", "from a import decide\ndef run(): return decide(3)\n")
+        self.commit()
+        self.write("a.py", "def decide(x): return x\n")
+        report = self.review("--full")
+        self.assertEqual(report["scope"]["consumers"], ["use.py"])
+        self.assertEqual(set(report["scope"]["checks"]), {"behavior", "consumer"})
+        self.write("a.py", "import use\ndef decide(x): return use.run()\n")
+        self.assertIn("boundary", self.review("--full")["scope"]["checks"])
+        self.assertIn("boundary", self.review("--route", "use.py", "a.py")["scope"]["checks"])
+
+    def test_device_sources_and_project_extensions_follow_the_same_baseline(self):
+        self.write("old.cuh", "__device__ float twice(float x) { return x + x; }\n")
+        self.write("types.idl", "message Old {}\n")
+        self.commit()
+        options = ("--source-suffix", ".idl")
+        baseline = self.write("saved.json", json.dumps(self.review(*options, "--snapshot")))
+        (self.root / "old.cuh").unlink()
+        self.write("step.cu", "void step() {}\n")
+        self.write("types.idl", "message Next {}\n")
+        self.write("run.hip", "void run() {}\n")
+        device = ["old.cuh", "run.hip", "step.cu"]
+        self.assertEqual(self.review()["changed"], device)
+        for args in (("--base", "HEAD"), ("--since", baseline)):
+            report = self.review(*options, *args)
+            self.assertEqual(report["changed"], [*device, "types.idl"])
+            self.assertEqual(report["scope"]["operators"], device)
+            self.assertIn("operator", report["scope"]["checks"])
+        self.assertEqual(self.review(*options, "--refresh", baseline), self.review(*options, "--snapshot"))
+        self.review("--since", baseline, expected=2)
+        self.review("--source-suffix", "*", expected=2)
+
+    def test_triton_launch_and_registered_gradient_have_distinct_meanings(self):
+        self.write(
+            "op.py",
+            "import triton\nfrom torch.library import triton_op, wrap_triton as wrap\n"
+            "@triton.jit\ndef tile(x): pass\n"
+            "@triton_op('example::add', mutates_args=())\n"
+            "def apply(x): wrap(tile)[(1,)](x)\n"
+            "def grad(ctx, g): tile[(2,)](g)\ndef save(ctx, inputs, out): pass\n"
+            "apply.register_autograd(grad, setup_context=save)\n"
+            "def unrelated(handlers, key): handlers[key]()\n",
+        )
+        self.assertEqual(self.review()["scope"]["operators"], ["op.py"])
+        self.commit()
+        targets = ("tile", "apply", "grad", "unrelated")
+        report = self.review(*(v for name in targets for v in ("--impact", "op.py:" + name)))
+        tile, apply, grad, unrelated = report["impact"]
+        self.assertEqual({b["source"] for b in tile["bindings"]}, {"apply", "grad"})
+        self.assertEqual(
+            {(b["relation"], b["target"], b["line"]) for b in apply["bindings"]},
+            {("launches", "tile", 6), ("registers backward", "grad", 9), ("registers context", "save", 9)},
+        )
+        self.assertIn("registers backward", {b["relation"] for b in grad["bindings"]})
+        self.assertNotIn("apply", [x["name"] for x in grad["callers"]])
+        self.assertFalse(unrelated.get("bindings"))
+        self.assertIn("operator", report["scope"]["checks"])
+
+    def test_native_impact_reports_candidates_and_ambiguous_names_separately(self):
+        self.write("ops.cuh", "namespace math {\n__global__ void tile(int x) {}\n}\n")
+        self.write("run.cu", "void step() { math::tile<<<1, 32>>>(4); /* other(); */ }\n")
+        self.write("tests/example.hip", "void trial() { hipLaunchKernelGGL(math::tile,1,2,0,0,3); }\n")
+        self.write("host.cpp", 'void start() { step(); const char* s = "tile(3)"; }\n')
+        self.commit()
+        args = ("--impact", "ops.cuh:math::tile", "--impact", "a.py:decide", "--impact", "run.cu:1")
+        tile, python, step = self.review(*args)["impact"]
+        self.assertEqual(python["qualified"], "decide")
+        self.assertEqual(tile["definition"], "ops.cuh:2")
+        self.assertEqual(tile["tests"], ["tests/example.hip"])
+        self.assertEqual({c["name"] for c in tile["callers"]}, {"step", "trial"})
+        self.assertEqual({c["relation"] for c in tile["callers"]}, {"may launch"})
+        self.assertEqual(step["callees"][0]["qualified"], "math::tile")
+        self.assertEqual(step["callers"][0]["relation"], "may call")
+        self.write("ops.cuh", "namespace math {\n__global__ void tile(int x) {}\nvoid tile() {}\n}\n")
+        self.review("--impact", "ops.cuh:math::tile", expected=2)
+        target = self.review("--impact", "ops.cuh:2")["impact"][0]
+        self.assertFalse(target["callers"])
+        self.assertEqual({x["path"] for x in target["ambiguous"]}, {"run.cu", "tests/example.hip"})
+        self.review("--impact", "run.cu:missing", expected=2)
+        self.review("--impact", "../outside.cu:1", expected=2)
+
+    def test_callback_removal_survives_incremental_review_and_line_moves_do_not_count(self):
+        source = (
+            "import torch\n@torch.library.custom_op('example::step', mutates_args=())\n"
+            "def step(x): return x + 1\ndef grad(ctx, g): return g\n"
+        )
+        registration = "step.register_autograd(backward=grad)\n"
+        self.write("ops.py", source + registration)
+        self.write("client.py", "from ops import step\ndef run(x): return step(x)\n")
+        self.write("unrelated.py", "from ops import grad as grad\n")
+        self.commit()
+        baseline = self.write("snapshot.json", json.dumps(self.review("--snapshot")))
+        scope = self.review("--impact", "client.py:run")["scope"]
+        self.assertEqual(scope["operators"], ["ops.py"])
+        self.assertEqual(self.review("--impact", "ops.py:step")["scope"]["consumers"], ["client.py"])
+        self.write("ops.py", "\n" + source + registration)
+        self.assertNotIn("bindings", self.review("--since", baseline))
+        self.write("ops.py", source)
+        for args in (("--base", "HEAD"), ("--since", baseline)):
+            result = self.review(*args)
+            self.assertIn("boundary", result["scope"]["checks"])
+            self.assertEqual(
+                result["bindings"]["removed"], [["ops.py", "step", "registers backward", "grad"]]
+            )
+        self.assertEqual(self.review("--refresh", baseline), self.review("--snapshot"))
+
+    def test_snapshot_scope_does_not_invent_an_import_change(self):
+        self.write("client.py", "from a import decide\nprint(decide(1))\n")
+        self.commit()
+        snapshot = self.write("s.json", json.dumps(self.review("--snapshot")))
+        self.write("client.py", "from a import decide\nprint(decide(2))\n")
+        self.assertEqual(self.review()["scope"], self.review("--since", snapshot)["scope"])
+        self.assertNotIn("boundary", self.review("--since", snapshot)["scope"]["checks"])
+
+    def test_template_kernel_after_annotation_and_bodyless_method(self):
+        self.write(
+            "reduce.cuh",
+            "struct Buffer { Buffer() = default; };\n"
+            "template<typename T>\nLAUNCH_BOUNDS(128, 4)\n__global__ void reduce(T x) {}\n"
+            "void dispatch(int x) { reduce<int><<<1, 2>>>(x); }\n",
+        )
+        target = self.review("--impact", "reduce.cuh:reduce")["impact"][0]
+        self.assertEqual(target["definition"], "reduce.cuh:4")
+        self.assertEqual(target["callers"][0]["lines"], [5])
+        self.assertEqual(target["parse_errors"], ["reduce.cuh"])
+
     def test_typescript_clones_history_and_snapshots_without_python_sources(self):
         self.git("rm", "-q", "a.py", "obsolete.py")
         code = (
@@ -405,6 +561,37 @@ valid="isinstance(x, Layout)"
         trace["metadata"] = {"viztracer_overflow": True}
         self.write("trace.json", json.dumps(trace))
         self.review("--trace", path, expected=2)
+
+    def test_device_events_distinguish_overlap_from_elapsed_time_and_python_calls(self):
+        def event(device, stream, start):
+            return {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "reduce",
+                "ts": start,
+                "dur": 4,
+                "args": {"device": device, "stream": stream, "noise": "private"},
+            }
+
+        events = [event(0, 1, 0), event(0, 2, 2), event(1, 1, 3), event(0, 1, 10)]
+        events.append(dict(event(0, 1, 20), cat="cuda_runtime", name="cudaLaunchKernel"))
+        path = self.write("trace.json", json.dumps({"traceEvents": events}))
+        report = self.review("--trace", path)
+        trace = report["trace"]
+        self.assertEqual((trace["calls"], trace["edges"]), (0, []))
+        self.assertEqual(trace["device_active_us"], {"0": 10, "1": 4})
+        self.assertEqual(sum(row["total_us"] for row in trace["kernels"]), 16)
+        self.assertEqual(len(trace["kernels"]), 3)
+        self.assertNotIn("private", json.dumps(trace))
+        self.assertIn("operator", report["scope"]["checks"])
+        compressed = path.with_suffix(".json.gz")
+        compressed.write_bytes(gzip.compress(path.read_bytes()))
+        self.assertEqual(self.review("--trace", compressed)["trace"], trace)
+        compressed.write_bytes(compressed.read_bytes()[:-5])
+        self.review("--trace", compressed, expected=2)
+        for broken in ({"dur": -1}, {"ts": float("nan")}, {"args": {"device": 1}}):
+            self.write("trace.json", json.dumps({"traceEvents": [*events, dict(events[0], **broken)]}))
+            self.review("--trace", path, expected=2)
 
     def test_sarif_compares_existing_tools_and_rejects_incomplete_runs(self):
         self.write("web/app file.ts", "const foo = 1;\n")

@@ -11,6 +11,8 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from native import NATIVE_SUFFIXES, native_impact
+
 
 def duplicates(root: Path):
     """Keep spans and similarity scores. The upstream JSON can contain whole functions."""
@@ -182,6 +184,23 @@ async def symbol_impact(client, root, location, doc, position):
 
 
 async def impact(root: Path, queries, graph):
+    native, python = [], []
+    for query in queries:
+        path = query.partition(":")[0]
+        if path.endswith(NATIVE_SUFFIXES):
+            if path not in graph.lines:
+                raise ValueError(f"Unknown native source file: {path}")
+            native.append(query)
+        else:
+            python.append(query)
+    results = native_impact(root, graph.lines, native) if native else {}
+    if python:
+        items = await python_impact(root, python, graph)
+        results.update(zip(python, items, strict=True))
+    return [results[q] for q in queries]
+
+
+async def python_impact(root: Path, queries, graph):
     """Use a single workspace session. Open-file mode misses references in other files."""
     from lsprotocol import types as t
     from pygls.lsp.client import BaseLanguageClient
@@ -226,14 +245,19 @@ async def impact(root: Path, queries, graph):
                     t.DidOpenTextDocumentParams(t.TextDocumentItem(uri, "python", 1, text))
                 )
             results = [await symbol_impact(client, root, *target) for target in targets]
-            for item in results:
-                path, _, number = item["definition"].rpartition(":")
-                item["qualified"] = graph.scope(path, int(number))
-                for site in item["callers"] + item["callees"]:
-                    site["qualified"] = graph.scope(site["path"], site["line"]) or site["name"]
+            annotate(results, graph)
             return results
     finally:
         async with asyncio.timeout(10):
             await client.shutdown_async(None)
             client.exit(None)
             await client.stop()
+
+
+def annotate(results, graph):
+    for item in results:
+        path, _, number = item["definition"].rpartition(":")
+        name = item["qualified"] = graph.scope(path, int(number))
+        for site in item["callers"] + item["callees"]:
+            site["qualified"] = graph.scope(site["path"], site["line"]) or site["name"]
+        item["bindings"] = [b for b in graph.operators.get(path, ()) if name in {b["source"], b["target"]}]

@@ -1,11 +1,20 @@
 ---
 name: engineering-review
-description: Review changes across languages for duplicated decisions, coupling, complexity, performance and behavior regressions. Use during development, refactoring and pull request review. Compare Git revisions, snapshots, existing SARIF reports or matched measurements. Use Python analysis for imports, callers, coverage and traces.
+description: Select and run checks during development, refactoring and review, from a numerical kernel to a shared framework or service. Trace callers, coupling, duplication and performance risk across languages. Compare Git revisions, snapshots, SARIF, coverage, traces and matched measurements.
 ---
 
 # Engineering Review
 
-Start with a behavior that must hold. Identify who makes the decision, which caller relies on it, and what assertion would fail if it changed. Keep reviews read-only unless the user asks for implementation. For a small change, use only the relevant checks.
+Start with a behavior that must hold. Identify who makes the decision, which caller relies on it, and what assertion would fail if it changed. Keep reviews read-only unless the user asks for implementation.
+
+## Match verification to the claim
+
+Choose checks from the task and the actual diff. Start where a defect would first be observable. Consider responsibility, contract, dependencies, behavior, cost and verification as questions to resolve. Skip irrelevant questions and paperwork. A small implementation can carry a large compatibility risk.
+
+- For a local rule, check a representative value and the boundary that could fail. For a [numerical operation](references/evidence.md#verify-a-numerical-operation), use an independent oracle, including applicable derivatives, layout constraints and execution backend.
+- Expand to a real consumer when an interface, binding or state transition can change. For shared behavior, check another supported implementation or an intentional rejection. Exercise the real entry point, restart, distributed layout or external consumer only for claims that depend on them.
+- Verify efficiency at the scope of the claim. Keep hot-path measurements independent of tracing. A faster kernel supports a kernel claim. A faster workflow needs matched end-to-end evidence.
+- Reassess after editing. Stop where the contract and cost relevant to the caller are demonstrably preserved. Reuse applicable results. State remaining uncertainty if evidence is missing. Avoid new layers, duplicated tests and numeric code-size targets.
 
 ## Choose the evidence
 
@@ -39,9 +48,9 @@ Keep the snapshot outside the repository. It includes paths, hashes, and diagnos
 
 ## Investigate the change
 
-For a cross-module change, run `--deep --json` with the selected baseline. Inspect the edited paths, `duplicates.pairs` and `history.pairs` with the actual callers. Use `candidates` to prioritize files with multiple signals. Check [language and tool coverage](references/evidence.md#language-and-tool-coverage) before interpreting the result.
+Read `scope.checks` as suggestions from the available evidence. Reconcile them with the user's goal and actual contracts. The default scan covers changed sources only. Use `--full` for unchanged Python importers and `--deep --json` when clones or history could change the decision. Inspect `duplicates.pairs`, `history.pairs` and `candidates` with actual callers. Check [language and tool coverage](references/evidence.md#language-and-tool-coverage) before interpreting the result.
 
-For Python, inspect `boundaries` and `graph.forwarders`. Use `--impact path.py:LINE` or `--impact path.py:Owner.method` to find callers, callees and tests. Repeat the option for related definitions in one session. In other languages, use the project's language server and build graph for those questions.
+Use `--impact path.py:Owner.method` or `--impact op.cu:LINE` for [calls and bindings](references/evidence.md#follow-a-decision). Repeat for related definitions. Distinguish Python calls, registered callbacks and native candidates. Check ambiguity and incomplete parses. Use the project's compiler, build graph or language server for missing evidence. Inspect `boundaries` and `graph.forwarders` for Python design changes.
 
 When a shared design or whiteboard is in scope, pass the JSON report to [Architecture Design](../architecture-design/SKILL.md) if available. Use `--refresh FILE` to update a local import snapshot on stdout, keeping the original baseline intact. Check changed relationships against an actual caller and its failure case. In a parallel change, review the merged result against the common baseline so a dependency cycle or duplicated policy spanning two patches stays visible.
 
@@ -59,9 +68,9 @@ See the [report reference](references/evidence.md) for metric definitions, custo
 
 ## Verify and report
 
-Use [measured evidence](references/evidence.md#measure-a-change) when tests move or execution changes. Compare coverage before and after on identical production sources, including lost branches. For trusted Python test suites, use `--record-coverage` and `--coverage`. Use `--trace` for Python call events. Compare untraced performance measurements with `--benchmark` using the project's workload and metric definitions. Avoid executing target code during a read-only review.
+Use [measured evidence](references/evidence.md#measure-a-change) when tests move or execution changes. Compare coverage before and after on identical production sources, including lost branches. For trusted Python test suites, use `--record-coverage` and `--coverage`. Use `--trace` for Python calls or recorded device kernels. Compare untraced performance measurements with `--benchmark` using the project's workload and metric definitions. Avoid executing target code during a read-only review.
 
-- Run the project's own formatter checks, lint, type checks, and affected tests. Account for moved code and changes in dependency direction. Use `--full` for the Python import graph.
+- Follow applicable project checks for formatting, lint, types and affected tests. Account for moved code and changes in dependency direction.
 - Compare both successful results and expected failures. Check subclasses, dynamic registration, and runtime bindings before treating code as unused. Benchmark hot paths separately with matched inputs.
 - Rank findings by impact. For each, give the file and line, caller, failure condition or maintenance cost, smallest useful fix, and verification result. Separate pre-existing findings, regressions, improvements, and unverified paths.
 - Exit `0` means the requested checks found no regressions, `1` flags a regression for review, and `2` means the check was incomplete. Renaming or moving code, adding forwarding functions, suppressing rules, or weakening tests can hide a regression. Verify the behavior directly.

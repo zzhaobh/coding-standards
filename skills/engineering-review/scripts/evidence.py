@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -91,13 +92,17 @@ def coverage_delta(root, before, after):
 
 
 def trace_summary(root, path):
-    """Aggregate nested complete events per process and thread, discarding values and absolute paths."""
-    trace = json.loads(path.read_bytes())
+    """Keep Python nesting separate from asynchronous device work in a Chrome trace."""
+    with gzip.open(path) if path.suffix == ".gz" else path.open("rb") as stream:
+        trace = json.load(stream)
     if trace.get("metadata", {}).get("viztracer_overflow"):
         raise ValueError("Trace buffer overflowed. Capture a smaller window")
-    events = defaultdict(list)
+    events, kernels = defaultdict(list), []
     for row in trace["traceEvents"]:
         if row["ph"] != "X":
+            continue
+        if row.get("cat") == "kernel":
+            kernels.append(row)
             continue
         match = re.fullmatch(r"(.+) \((.+\.py):(\d+)\)", row["name"])
         if not match:
@@ -107,9 +112,46 @@ def trace_summary(root, path):
         if source.is_relative_to(root):
             label = f"{source.relative_to(root)}:{line} {name}"
             events[row["pid"], row["tid"]].append((row["ts"], row["dur"], label))
-    if not events:
-        raise ValueError("No Python events from this checkout. Check the trace and absolute include path")
-    return nested_calls(events)
+    if not events and not kernels:
+        raise ValueError(
+            "No local Python calls or complete device kernels. Check trace capture and filters"
+        )
+    summary = nested_calls(events)
+    if kernels:
+        summary.update(device_work(kernels))
+    return summary
+
+
+def device_work(rows):
+    """Union intervals on each device. Overlapping streams share time, never a Python call stack."""
+    duration, count, active, ends = Counter(), Counter(), Counter(), {}
+    for row in sorted(rows, key=lambda r: r["ts"]):
+        device, stream = row["args"]["device"], row["args"]["stream"]
+        name, start, elapsed = row["name"], row["ts"], row["dur"]
+        if (
+            not all(type(i) is int and i >= 0 for i in (device, stream))
+            or not isinstance(name, str)
+            or not name.strip()
+        ):
+            raise ValueError("Expected a kernel name and numeric device and stream IDs")
+        if (
+            not all(type(t) in (int, float) and math.isfinite(t) for t in (start, elapsed, start + elapsed))
+            or elapsed < 0
+        ):
+            raise ValueError("Invalid device timing")
+        key = device, stream, name
+        duration[key] += elapsed
+        count[key] += 1
+        end, previous = start + elapsed, ends.get(device, start)
+        active[device] += max(0, elapsed - max(0, previous - start))
+        ends[device] = max(previous, end)
+    return {
+        "device_active_us": dict(active),
+        "kernels": [
+            {"device": d, "stream": s, "name": n, "calls": count[d, s, n], "total_us": us}
+            for (d, s, n), us in duration.most_common()
+        ],
+    }
 
 
 def nested_calls(events):

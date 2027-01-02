@@ -160,13 +160,70 @@ def forwarded_call(node):
     return None
 
 
+def operator_bindings(tree, graph, path):
+    """Describe explicit local dispatch separately from direct language-server calls."""
+    names = {
+        alias.asname or alias.name: f"{node.module}.{alias.name}"
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module in ("triton", "torch.library")
+        for alias in node.names
+    }
+    kernels, operators = set(), set()
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for decorator in fn.decorator_list:
+            spelling = ast.unparse(decorator.func if isinstance(decorator, ast.Call) else decorator)
+            name = names.get(spelling, spelling)
+            if name == "triton.jit":
+                kernels.add(fn.name)
+            if name in {"torch.library.triton_op", "torch.library.custom_op"}:
+                operators.add(fn.name)
+    if not kernels and not operators:
+        return None
+    links = []
+    local = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        for source, relation, target in dispatch(
+            call, names, kernels, operators, graph.scope(path, call.lineno)
+        ):
+            if source and target in local:
+                links.append(
+                    {"source": source, "relation": relation, "target": target, "line": call.lineno}
+                )
+    return links
+
+
+def dispatch(call, names, kernels, operators, owner):
+    func = call.func
+    if isinstance(func, ast.Subscript):
+        target = func.value
+        if isinstance(target, ast.Call) and target.args:
+            wrapper = ast.unparse(target.func)
+            if names.get(wrapper, wrapper) == "torch.library.wrap_triton":
+                target = target.args[0]
+        if isinstance(target, ast.Name) and target.id in kernels:
+            yield owner, "launches", target.id
+    elif isinstance(func, ast.Attribute) and func.attr == "register_autograd":
+        op = ast.unparse(func.value)
+        if op in operators:
+            args = {kw.arg: kw.value for kw in call.keywords}
+            backward = call.args[0] if call.args else args.get("backward")
+            if backward is not None:
+                yield op, "registers backward", ast.unparse(backward)
+            if context := args.get("setup_context"):
+                yield op, "registers context", ast.unparse(context)
+
+
 class Graph:
     def __init__(self, sources: dict[str, bytes], paths: set[str], policy: Policy):
         self.lines = {p: len(content.splitlines()) for p, content in sources.items()}
         self.cli, self.edges, self.typing = set(), set(), set()
+        self.operators = {}
         self.findings, self.forwarders = [], []
         self.functions, self.names, self.locations = {}, {}, {}
         self.symbols = defaultdict(list)
+        self.siblings = defaultdict(list)
         paths = {p for p in paths if p.endswith(".py")}
         source_root = "" if "src/__init__.py" in paths else "src/"
         modules = {module(p): p for p in sorted(paths)}
@@ -178,8 +235,13 @@ class Graph:
             tree = ast.parse(content, filename=path)
             self.names[path] = module(path.removeprefix(source_root))
             self.describe(path, tree)
+            if b"triton" in content or b"custom_op" in content:
+                links = operator_bindings(tree, self, path)
+                if links is not None:
+                    self.operators[path] = links
             for ref in imports(path.removeprefix(source_root), tree, modules):
                 self.add_import(path, ref, modules, policy)
+        self.resolve_script_imports()
         self.typing -= self.edges
         self.edges |= self.typing
         self.findings.extend(policy.findings(self, sources))
@@ -208,9 +270,10 @@ class Graph:
     def add_import(self, path, ref, modules, policy):
         source = self.names[path]
         destination = modules.get(ref.target)
-        if destination is None and path in self.cli:
-            folder = source.rpartition(".")[0]
-            destination = modules.get(f"{folder}.{ref.target}")
+        if destination is None:
+            sibling = modules.get(f"{source.rpartition('.')[0]}.{ref.target}")
+            if sibling and sibling != path:
+                self.siblings[path].append((sibling, ref))
         if destination and path != destination:
             edge = (path, destination)
             (self.typing if ref.type_only else self.edges).add(edge)
@@ -228,6 +291,21 @@ class Graph:
             self.findings.append(
                 (path, ref.line, "ARCH06", f"Cross-module private import {ref.target} → {ref.member}")
             )
+
+    def resolve_script_imports(self):
+        """A directly executed script keeps its directory on the import path for its helpers."""
+        pending = list(self.cli)
+        while pending:
+            source = pending.pop()
+            for target, ref in self.siblings.pop(source, ()):
+                edge = source, target
+                if ref.type_only:
+                    self.typing.add(edge)
+                    continue
+                self.edges.add(edge)
+                self.locations.setdefault(edge, ref.line)
+                if source.rpartition("/")[0] == target.rpartition("/")[0]:
+                    pending.append(target)
 
     def forbidden_imports(self, callers, rule):
         # A terminal represents a specific imported symbol, even if it has no source file.

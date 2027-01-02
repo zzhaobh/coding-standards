@@ -140,6 +140,44 @@ class BoardTest(unittest.TestCase):
         self.run_board(self.board, "--check")
         self.assertEqual(self.run_board("--mermaid").count("-->"), 1)
 
+    def test_indirect_dispatch_and_device_execution_keep_their_evidence(self):
+        self.data = {
+            "impact": [
+                {
+                    "definition": "op.py:1",
+                    "qualified": "run",
+                    "callers": [],
+                    "callees": [],
+                    "bindings": [
+                        {"source": "run", "target": "grad", "relation": "registers backward", "line": 5}
+                    ],
+                },
+                {
+                    "definition": "sum.cu:1",
+                    "qualified": "step",
+                    "callers": [],
+                    "callees": [{"path": "sum.cuh", "qualified": "reduce", "relation": "may launch"}],
+                },
+            ]
+        }
+        diagram = self.run_board("--mermaid")
+        self.assertIn("registers backward", diagram)
+        self.assertIn("may launch", diagram)
+        self.assertNotIn("|calls|", diagram)
+        self.data = {
+            "trace": {
+                "functions": [],
+                "edges": [],
+                "kernels": [
+                    {"device": 1, "stream": 2, "name": "reduce", "calls": 4},
+                ],
+            }
+        }
+        diagram = self.run_board("--mermaid")
+        self.assertIn("device 1", diagram)
+        self.assertIn("stream 2", diagram)
+        self.assertIn("reduce", diagram)
+
     def test_watched_model_reports_unmapped_changes(self):
         self.data["watch"] = {"api": ["web/*.ts", "service/*.go"], "db": ["db/*.sql"]}
         changes = self.root / "revision.json"

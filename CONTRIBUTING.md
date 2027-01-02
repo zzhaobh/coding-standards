@@ -11,7 +11,7 @@ A useful check catches a specific failure and explains what a developer can do a
 | A review decision that applies across projects | [Engineering Review](skills/engineering-review/SKILL.md) |
 | A reproducible change in source discovery, SARIF, diagnostics or baseline comparison | [CLI](skills/engineering-review/scripts/review.py) |
 | Import resolution, graph metrics, or boundary matching | [Architecture analysis](skills/engineering-review/scripts/architecture.py) |
-| Clone spans and symbol references | [Impact analysis](skills/engineering-review/scripts/impact.py) |
+| Clone spans and symbol references | [Impact analysis](skills/engineering-review/scripts/impact.py) and [native candidates](skills/engineering-review/scripts/native.py) |
 | Coverage, traces, and measurements | [Measured behavior](skills/engineering-review/scripts/evidence.py) |
 | A rule specific to one project | Keep it in the target repository. See [project policy examples](skills/engineering-review/references/evidence.md#write-a-project-policy). |
 
@@ -30,7 +30,7 @@ python -B -m unittest discover -s tests -v
 python -B skills/engineering-review/scripts/review.py --base HEAD --deep
 ```
 
-The last command reviews local edits. For a committed branch, use `--base "$(git merge-base HEAD origin/main)"`. Tests invoke the CLI against disposable repositories. Keep fixtures synthetic and deterministic. Tests run locally using synthetic Python, TypeScript, and Go sources. They require no external services or application checkout.
+The last command reviews local edits. For a committed branch, use `--base "$(git merge-base HEAD origin/main)"`. Tests invoke the CLI against disposable repositories. Keep fixtures synthetic and deterministic. Tests use Python, TypeScript, Go, C++, CUDA and HIP sources and small trace samples. They require no hardware accelerator, external services or application checkout.
 
 ## Submit a change
 
