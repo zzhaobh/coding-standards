@@ -88,6 +88,26 @@ The parser recognizes relative imports, imports inside functions, and literal ab
 
 Static resolution has limits. Inspect re-exports, multiple source roots, platform checks, aliases, runtime injection, attribute access, test doubles, and subprocess calls separately. Confirm a real caller before deleting code.
 
+## Index Python calls
+
+For one definition start with `--impact`. For changes to shared wiring or repeated reviews, index the checkout once. Use the [review environment](../SKILL.md#establish-a-baseline). Keep snapshots local. They include paths, identifiers, diagnostics and hashes. Treat them as sensitive even though the call index omits source bodies and hashes string keys.
+
+```bash
+set -o pipefail
+work="$(mktemp -d)"
+python -B "$REVIEW" --calls --snapshot | gzip -1 > "$work/before.json.gz"
+# Edit the project. Keep the baseline intact.
+python -B "$REVIEW" --since "$work/before.json.gz" --json > "$work/change.json"
+python -B "$REVIEW" --refresh "$work/before.json.gz" | gzip -1 > "$work/current.json.gz"
+```
+
+Plain JSON works too. `--calls --base HEAD --json` compares against Git directly. `--since` and `--refresh` inherit the index from the saved snapshot. Start a new baseline when enabling indexing on an older snapshot or changing policy. Pass the same policy options every time. A comparison can exit 1 with a usable report. Exit 2 means incomplete evidence.
+
+- `call_graph.nodes` maps `path.py:qualified.name` to a definition line. Module statements use `<module>`. Each edge has `[source, relation, target, site_line]`. Comparisons add `call_graph.changes.added` and `removed` with the first three fields. A line move, ordering change or repeated call can leave these sets unchanged.
+- `calls` records a syntactically resolved target, including explicit imports and re-exports. `may call` marks possible dispatch through aliases, a typed receiver, single inheritance, a simple factory or a literal registry key. `registers` records a possible callback binding. Operator launches and backward bindings retain their own labels. None establish execution.
+- Read `unresolved` as `[source, expression, line, relation]` and `external` as a count of sites classified outside the project or as builtins. Inspect dynamic keys, decorators, monkey patches, competing definitions, multiple inheritance and runtime discovery at the source. Constructors and callbacks may run code absent from this graph. Confirm sensitive paths with tests or traces. Missing edges cannot justify deleting code.
+- Indexed snapshots keep file-local `call_facts`. Refresh checks file hashes, reparses changed files and affected script neighbors, then links calls across the checkout again. Adding or removing files or enforcing transitive import boundaries triggers a full parse after a change. A comparison with `--deep` or `--impact` also inspects the current sources in full. Keep these separate from quick refreshes.
+
 ## Write a project policy
 
 Maintain the policy in the repository that owns the code. Pass a TOML file with `--policy FILE`. The optional `--acceptance-dir DIR` and `--scripts-dir DIR` override the corresponding directory settings for another checkout layout. Keep them identical on snapshot and comparison runs. Use repository-relative directory paths ending in `/`. Each rule needs a unique code, a reason, a source glob over dotted module names, and one or more target prefixes. A prefix matches a package, module, or explicitly imported symbol and its descendants.
@@ -106,6 +126,29 @@ reason = "Domain logic imports a transport or storage implementation"
 This rule flags `from store.http import Client` inside `store.domain.orders`. The reverse import is allowed. Regular boundary rules skip type-only imports. The built-in `ARCH06` checks explicit private imports across immediate children of `private_packages` and between modules under `scripts`. It also checks type-only imports. List more specific packages first.
 
 A boundary follows runtime import chains through the whole repository. The report preserves direct sites and gives one shortest witness per indirect source and target prefix. Broad configuration packages can connect unrelated symbols. Treat the path as a reason to inspect value flow. A symbol rule matches explicit imports and literal dynamic module names. It cannot resolve every attribute access or computed import.
+
+To constrain a call path independently of imports, use a source glob over dotted, qualified names and target prefixes. This rule enables the index automatically.
+
+```toml
+[[call_boundary]]
+code = "FLOW01"
+source = "store.api.submit"
+targets = ["store.backend.write"]
+reason = "Submission must use the durable queue"
+```
+
+The report gives a shortest witness per matching source and target prefix through `calls` edges, including intermediate functions. It skips inferred methods, callbacks and other candidate links. A change in a helper can create a finding on an unchanged caller. Test a violating and an allowed path before enforcing the rule. Inspect dynamic dispatch separately.
+
+## Check Single Choice
+
+Identify which decision a new variant changes. Ask what would fail if the next addition were made only at the expected owner. For example, a command parser can reject a valid new exporter when it maintains a separate list of format names. Derive its choices from the existing export table if both represent the same public contract. A versioned wire protocol or an authorization policy can intentionally support a smaller set.
+
+Use `--deep --json` to find leads alongside the existing clone detector and co-change history.
+
+- `duplicates.choices` groups identical unordered sets of at least two distinct string literals in Python `Literal` types, simple `match` cases, same-selector `if/elif` equality chains and dictionaries of named references. Inspect each symbol and line. Names of alternatives stay out of these groups. Different sets, computed values, aliases and registry discovery need manual review. Search for a recent variant and check what changed alongside its declaration.
+- `duplicates.functions` groups substantial Python bodies after local renaming and normalization of a terminal return guard or conditional expression. It keeps operator, operand order, member and literal distinctions. Nested scopes and short bodies are skipped. Check defaults, side effects, receiver semantics and independent reasons to change before sharing behavior.
+
+Neither signal fails the review. Report a repeated decision only after confirming the contract and a real way for the sites to drift. Rehearse another variant and verify existing behavior, unknown inputs and the affected caller. Do not merge tests, independent policy or unrelated features to shrink a count.
 
 ## Structural rules
 

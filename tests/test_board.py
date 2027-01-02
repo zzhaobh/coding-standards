@@ -1,5 +1,6 @@
 """Exercise editable diagrams through the same CLI a skill user runs."""
 
+import gzip
 import json
 import subprocess
 import sys
@@ -37,6 +38,52 @@ class BoardTest(unittest.TestCase):
         if expected == 2:
             self.assertIn("Board incomplete", result.stderr)
         return result.stdout
+
+    def test_index_neighborhood_and_changed_bindings_preserve_stable_ids(self):
+        self.data = {
+            "hashes": {"a.py": "123"},
+            "typing": [],
+            "edges": [],
+            "call_graph": {
+                "nodes": {"a.py:start": 2, "b.py:load": 3, "b.py:run": 7},
+                "edges": [
+                    ["a.py:start", "calls", "b.py:load", 2],
+                    ["b.py:load", "may call", "b.py:run", 4],
+                ],
+            },
+        }
+        args = ["--calls", "--around", "a.py:start"]
+        self.assertNotIn('["run ', self.run_board(*args, "--mermaid"))
+        text = self.run_board(*args, "--depth", "2", "--mermaid")
+        self.assertIn('["run ', text)
+        self.assertIn("may call", text)
+        self.run_board(self.board, *args)
+        self.data["call_graph"]["edges"][0][-1] = 500
+        self.run_board(self.board, *args, "--check")
+        self.data["call_graph"]["changes"] = {
+            "removed": [["old.py:go", "calls", "b.py:load"]],
+            "added": [["a.py:start", "calls", "b.py:load"]],
+        }
+        diff = self.run_board("--changes", "--mermaid")
+        self.assertIn("removed calls", diff)
+        self.assertIn("added calls", diff)
+        self.assertNotIn('["run ', diff)
+        self.run_board("--calls", "--around", "missing", "--mermaid", expected=2)
+
+    def test_calls_reach_a_watched_owner_without_edits_to_its_file(self):
+        self.data["watch"] = {"api": ["api/*.py"], "db": ["sql/*.py"]}
+        report = {
+            "changed": ["wiring.py"],
+            "call_graph": {
+                "changes": {"added": [["api/view.py:show", "calls", "sql/store.py:fetch"]], "removed": []}
+            },
+        }
+        path = self.root / "review.json.gz"
+        path.write_bytes(gzip.compress(json.dumps(report).encode()))
+        result = json.loads(self.run_board("--affected-by", path))
+        self.assertEqual(result["linked_only"], ["api/view.py", "sql/store.py"])
+        self.assertEqual(result["review"], {"api": ["api/view.py"], "db": ["sql/store.py"]})
+        self.assertEqual(result["unmapped"], ["wiring.py"])
 
     def test_incremental_preserves_user_work_and_noop_does_not_write(self):
         self.run_board(self.board, "--check", expected=1)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+import zlib
 from collections import Counter
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -121,7 +123,40 @@ def system_context(data, focus):
     return {"title": f"System context · {model[focus]['name']}", "nodes": nodes, "edges": edges}
 
 
-def view(data, include, around):
+def indexed_view(data, changes):
+    """Keep call sites in the review. Moving a definition does not rename the board object."""
+    index = data["call_graph"]
+    if changes:
+        edges = {
+            (a, f"{status} {verb}", b)
+            for status in ("added", "removed")
+            for a, verb, b in index["changes"][status]
+        }
+        keys = {k for a, _, b in edges for k in (a, b)}
+        title = "Changed Python relationships"
+    else:
+        edges = {(a, verb, b) for a, verb, b, _ in index["edges"]}
+        keys = index["nodes"]
+        title = "Static Python calls and candidate bindings"
+    labels = {k: f"{k.rpartition(':')[2]}\n{k.rpartition(':')[0]}" for k in keys}
+    return {"title": title, "nodes": labels, "edges": [list(e) for e in sorted(edges)]}
+
+
+def neighborhood(keys, edges, focus, depth):
+    if focus not in keys:
+        raise ValueError(f"Unknown focus in this view: {focus}")
+    found = {focus}
+    for _ in range(depth):
+        peers = {
+            k for a, _, b in edges if a in keys and b in keys and (a in found or b in found) for k in (a, b)
+        }
+        if peers <= found:
+            break
+        found.update(peers)
+    return found
+
+
+def view(data, include, around, depth=1):
     title, nodes, edges = evidence(data)
     for s in (title, *nodes, *nodes.values()):
         if not isinstance(s, str) or not s.strip():
@@ -131,10 +166,7 @@ def view(data, include, around):
             raise ValueError(f"Invalid relationship {a!r} -> {b!r}")
     keys = {k for k in nodes if not include or any(fnmatchcase(k, p) for p in include)}
     if around:
-        if around not in keys:
-            raise ValueError(f"Unknown focus in this view: {around}")
-        neighbors = {k for a, _, b in edges if around in (a, b) for k in (a, b)}
-        keys &= neighbors | {around}
+        keys = neighborhood(keys, edges, around, depth)
         title += f" around {around}"
     if not keys:
         raise ValueError("Empty view. Check the evidence and filters before removing a board")
@@ -152,6 +184,14 @@ def identity(*parts):
 def affected(data, report):
     """Identify design decisions to revisit without inferring a boundary change from an edit."""
     changed = set(report["changed"])
+    changes = report.get("call_graph", {}).get("changes", {})
+    linked = {
+        endpoint.rpartition(":")[0]
+        for group in changes.values()
+        for a, _, b in group
+        for endpoint in (a, b)
+    }
+    changed.update(linked)
     unmatched = changed.copy()
     hits = {}
     for key, patterns in data.get("watch", {}).items():
@@ -162,7 +202,10 @@ def affected(data, report):
             hits[key] = paths
             unmatched.difference_update(paths)
     neighbors = sorted([a, verb, b] for a, verb, b in data["edges"] if a in hits or b in hits)
-    return {"review": hits, "relationships": neighbors, "unmapped": sorted(unmatched)}
+    result = {"review": hits, "relationships": neighbors, "unmapped": sorted(unmatched)}
+    if changes:
+        result["linked_only"] = sorted(linked.difference(report["changed"]))
+    return result
 
 
 def mermaid(title, nodes, edges):
@@ -377,13 +420,21 @@ def sync(path, selected, check):
     return 0
 
 
-def main():
+def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="Model or engineering-review JSON")
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("board", type=Path, nargs="?", help="Editable, uncompressed .drawio file")
     parser.add_argument("--include", action="append", help="Keep matching IDs (repeatable shell glob)")
+    projection = parser.add_mutually_exclusive_group()
+    projection.add_argument(
+        "--calls", action="store_true", help="Use the Python index in a snapshot or report"
+    )
+    projection.add_argument(
+        "--changes", action="store_true", help="Show added and removed call relationships"
+    )
     focus = parser.add_mutually_exclusive_group()
+    parser.add_argument("--depth", type=int, help="Hops from --around, default one")
     focus.add_argument("--around", help="Include one ID and its immediate neighbors")
     focus.add_argument("--context", help="Project one system and its direct interactions from a landscape")
     parser.add_argument("--check", action="store_true", help="Report drift without writing")
@@ -393,17 +444,33 @@ def main():
     args = parser.parse_args()
     if args.check and not args.board:
         parser.error("--check needs a .drawio board")
+    if args.depth is not None and (not args.around or args.depth < 1):
+        parser.error("--depth needs --around and a positive integer")
+    if (args.calls or args.changes) and (args.context or args.affected_by or args.plantuml):
+        parser.error("Call projections require a code view")
     if args.affected_by and (args.include or args.around or args.context):
         parser.error("Check watches across the complete model without view filters")
     if args.context and args.include:
         parser.error("A system context includes all direct interactions. Use --around for a filtered view")
+    return args
+
+
+def load(path):
+    with gzip.open(path) if path.suffix == ".gz" else path.open("rb") as stream:
+        return json.load(stream)
+
+
+def main():
+    args = arguments()
     try:
-        data = json.loads(args.evidence.read_bytes())
-        if args.context:
+        data = load(args.evidence)
+        if args.calls or args.changes:
+            data = indexed_view(data, args.changes)
+        elif args.context:
             data = system_context(data, args.context)
-        selected = view(data, args.include, args.around)
+        selected = view(data, args.include, args.around, args.depth or 1)
         if args.affected_by:
-            print(json.dumps(affected(data, json.loads(args.affected_by.read_bytes())), sort_keys=True))
+            print(json.dumps(affected(data, load(args.affected_by)), sort_keys=True))
             return 0
         if args.mermaid:
             print(*mermaid(*selected), sep="\n")
@@ -412,7 +479,17 @@ def main():
             print(*plantuml(data, *selected), sep="\n")
             return 0
         return sync(args.board, selected, args.check)
-    except (OSError, ET.ParseError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+    except (
+        OSError,
+        EOFError,
+        zlib.error,
+        ET.ParseError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        IndexError,
+    ) as error:
         print(f"Board incomplete: {error}", file=sys.stderr)
         return 2
 

@@ -11,6 +11,7 @@ A useful check catches a specific failure and explains what a developer can do a
 | A review decision that applies across projects | [Engineering Review](skills/engineering-review/SKILL.md) |
 | A reproducible change in source discovery, SARIF, diagnostics or baseline comparison | [CLI](skills/engineering-review/scripts/review.py) |
 | Import resolution, graph metrics, or boundary matching | [Architecture analysis](skills/engineering-review/scripts/architecture.py) |
+| Python call sites, possible bindings and call paths | [Call index](skills/engineering-review/scripts/calls.py) |
 | Clone spans and symbol references | [Impact analysis](skills/engineering-review/scripts/impact.py) and [native candidates](skills/engineering-review/scripts/native.py) |
 | Coverage, traces, and measurements | [Measured behavior](skills/engineering-review/scripts/evidence.py) |
 | A rule specific to one project | Keep it in the target repository. See [project policy examples](skills/engineering-review/references/evidence.md#write-a-project-policy). |

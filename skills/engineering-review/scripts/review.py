@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ from itertools import combinations
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import calls
 from architecture import Graph, Policy, compare_graphs, route
 from evidence import benchmark, coverage_delta, record_coverage, trace_summary
 from impact import duplicates, impact
@@ -204,9 +206,9 @@ def read_sarif(root, path):
     return sorted(tools), findings
 
 
-def inspect(snapshot, limit: int, policy: Policy, *, deep=False, queries=()):
+def inspect(snapshot, limit: int, policy: Policy, *, deep=False, queries=(), indexed=False):
     sources, paths = snapshot
-    graph = Graph(sources, paths, policy)
+    graph = Graph(sources, paths, policy, indexed=indexed, clones=deep)
     issues = []
     extra = {}
     findings = graph.findings
@@ -216,6 +218,12 @@ def inspect(snapshot, limit: int, policy: Policy, *, deep=False, queries=()):
                 findings.extend(run_ruff(root, limit))
             if deep:
                 extra["duplicates"] = duplicates(root)
+                for category, groups in (("functions", graph.clones), ("choices", graph.choices)):
+                    extra["duplicates"][category] = [
+                        sorted(group, key=lambda m: (m["symbol"], m["line"]))
+                        for group in groups.values()
+                        if len(group) > 1
+                    ]
             if queries:
                 extra["impact"] = asyncio.run(impact(root, queries, graph))
     for path, line, rule, message in findings:
@@ -267,11 +275,18 @@ def refresh_paths(sources, changed, entries):
     return changed | {p for p in sources if p.endswith(".py") and p.rpartition("/")[0] in affected}
 
 
-def capture(root, settings, policy, refresh):
+def call_index(graph, policy, issues):
+    index = calls.Index(graph.facts).link(graph.operators)
+    for key, line, code, message in calls.violations(index, graph.facts, policy.call_boundary):
+        path, _, owner = key.rpartition(":")
+        issues.append(Finding(path, line, code, owner, message))
+    return index
+
+
+def capture(root, settings, policy, saved):
     sources, hashes = worktree(root, settings)
     current = sources
-    if refresh:
-        saved = json.loads(refresh.read_bytes())
+    if saved is not None:
         changed = snapshot_changes(saved, settings, hashes)
         if not changed:
             return saved
@@ -279,15 +294,29 @@ def capture(root, settings, policy, refresh):
         if sources.keys() == saved["hashes"].keys() and not policy.boundary:
             paths = refresh_paths(sources, changed, saved["entries"])
             current = {p: sources[p] for p in sorted(paths)}
-    graph, issues, _ = inspect((current, sources.keys()), settings["threshold"], policy)
+    indexed = settings.get("calls", False)
+    graph, issues, _ = inspect((current, sources.keys()), settings["threshold"], policy, indexed=indexed)
     if current is not sources:
         graph.lines = saved["lines"] | graph.lines
         graph.cli.update(set(saved["entries"]) - current.keys())
         graph.operators.update((p, links) for p, links in saved["operators"].items() if p not in current)
         graph.edges.update((a, b) for a, b in saved["edges"] if a not in current)
         graph.typing.update((a, b) for a, b in saved["typing"] if a not in current)
-        issues.extend(Finding(**f) for f in saved["issues"] if f["path"] not in current)
+        graph.facts.update((p, row) for p, row in saved.get("call_facts", {}).items() if p not in current)
+        graph.forwarders.extend(f for f in saved.get("forwarders", []) if f["path"] not in current)
+        call_codes = {rule["code"] for rule in policy.call_boundary}
+        issues.extend(
+            Finding(**f)
+            for f in saved["issues"]
+            if f["path"] not in current and f["rule"] not in call_codes
+        )
+    index = {}
+    if indexed:
+        index["call_facts"] = graph.facts
+        index["call_graph"] = call_index(graph, policy, issues)
+        index["forwarders"] = sorted(graph.forwarders, key=lambda f: (f["path"], f["line"]))
     return {
+        **index,
         "settings": settings,
         "hashes": hashes,
         "lines": graph.lines,
@@ -299,17 +328,23 @@ def capture(root, settings, policy, refresh):
     }
 
 
-def since_capture(root, saved, settings, policy, full):
-    sources, hashes = worktree(root, settings)
-    changed = sorted(snapshot_changes(saved, settings, hashes))
-    scope = saved["hashes"].keys() | hashes.keys() if full else set(changed)
+def restore(saved, policy, scope):
     old = Graph({}, set(), policy)
     old.operators = {p: links for p, links in saved["operators"].items() if p in scope}
     old.lines = {p: n for p, n in saved["lines"].items() if p in scope}
     old.edges = {(a, b) for a, b in saved["edges"] if a in scope}
     old.typing = {(a, b) for a, b in saved["typing"] if a in scope}
-    old.cli = set(saved["entries"]) & scope
+    old.cli = set(saved["entries"]).intersection(scope)
+    old.forwarders = [f for f in saved.get("forwarders", []) if f["path"] in scope]
     prior = [Finding(**f) for f in saved["issues"] if f["path"] in scope]
+    return old, prior
+
+
+def since_capture(root, saved, settings, policy, full):
+    sources, hashes = worktree(root, settings)
+    changed = sorted(snapshot_changes(saved, settings, hashes))
+    scope = saved["hashes"].keys() | hashes.keys() if full else set(changed)
+    old, prior = restore(saved, policy, scope)
     current = {p: content for p, content in sources.items() if p in scope}
     return old, prior, (current, sources.keys()), changed
 
@@ -393,7 +428,14 @@ def review_settings(root, args):
         "policy": hashlib.sha256(config).hexdigest(),
         "checkout": hashlib.sha256(os.fsencode(root)).hexdigest(),
     }
-    return policy, settings
+    baseline = args.refresh or args.since
+    saved = None
+    if baseline:
+        with gzip.open(baseline) if baseline.suffix == ".gz" else baseline.open("rb") as stream:
+            saved = json.load(stream)
+    if args.calls or policy.call_boundary or (saved is not None and "call_graph" in saved):
+        settings["calls"] = 1
+    return policy, settings, saved
 
 
 def binding_changes(old, new):
@@ -416,6 +458,10 @@ def review_scope(report, old, new):
     before, after = old.edges - old.typing, new.edges - new.typing
     consumers = {a for a, b in before | after if b in changed}
     dependencies = {b for a, b in before | after if a in changed}
+    changed_calls = report.get("call_graph", {}).get("changes", {})
+    for group in changed_calls.values():
+        consumers.update(a.rpartition(":")[0] for a, _, _ in group)
+        dependencies.update(b.rpartition(":")[0] for _, _, b in group)
     for item in targets:
         dependencies.update(c["path"] for c in item["callees"])
         consumers.update(
@@ -436,30 +482,29 @@ def review_scope(report, old, new):
     if consumers:
         checks["consumer"] = "Inspect dependent contracts. Exercise a consumer if its behavior can change."
     graph = report.get("graph", {})
-    if "bindings" in report or graph.get("route") or (graph and before != after):
+    if (
+        "bindings" in report
+        or any(changed_calls.values())
+        or graph.get("route")
+        or (graph and before != after)
+    ):
         checks["boundary"] = (
             "Trace ownership and failure across the affected path. Verify changed bindings."
         )
     return {"checks": checks, "operators": sorted(operators), "consumers": sorted(consumers)}
 
 
-def review(root, args):
-    policy, settings = review_settings(root, args)
-    if args.snapshot:
-        return capture(root, settings, policy, args.refresh)
-    args.history = args.history or (300 if args.deep else 0)
-    args.full = bool(
-        args.full
-        or args.policy
-        or args.acceptance_dir
-        or args.scripts_dir
-        or args.route
-        or args.impact
-        or args.history
-    )
+def review_states(root, args, policy, settings, saved):
+    """A call snapshot already contains the import graph and lint results needed for a comparison."""
+    indexed = settings.get("calls", False)
+    if args.since and indexed and not (args.deep or args.impact):
+        latest = capture(root, settings, policy, saved)
+        changed = sorted(snapshot_changes(saved, settings, latest["hashes"]))
+        old, prior = restore(saved, policy, saved["hashes"])
+        new, current = restore(latest, policy, latest["hashes"])
+        return "snapshot", changed, (old, prior), (new, current, {"call_graph": latest["call_graph"]})
     if args.since:
         revision = "snapshot"
-        saved = json.loads(args.since.read_bytes())
         old, prior, after, changed = since_capture(root, saved, settings, policy, args.full)
     else:
         revision = (
@@ -469,8 +514,39 @@ def review(root, args):
         changed = sorted(
             p for p in before[0].keys() | after[0].keys() if before[0].get(p) != after[0].get(p)
         )
-        old, prior, _ = inspect(before, args.max_complexity, policy)
-    new, current, detail = inspect(after, args.max_complexity, policy, deep=args.deep, queries=args.impact)
+        old, prior, _ = inspect(before, args.max_complexity, policy, indexed=indexed)
+    new, current, detail = inspect(
+        after, args.max_complexity, policy, deep=args.deep, queries=args.impact, indexed=indexed
+    )
+    if indexed:
+        detail["call_graph"] = call_index(new, policy, current)
+    return revision, changed, (old, prior), (new, current, detail)
+
+
+def review(root, args):
+    policy, settings, saved = review_settings(root, args)
+    if args.snapshot:
+        return capture(root, settings, policy, saved)
+    args.history = args.history or (300 if args.deep else 0)
+    args.full = any(
+        (
+            args.full,
+            args.policy,
+            args.acceptance_dir,
+            args.scripts_dir,
+            args.route,
+            args.impact,
+            settings.get("calls"),
+            args.history,
+        )
+    )
+    revision, changed, baseline, latest = review_states(root, args, policy, settings, saved)
+    old, prior = baseline
+    new, current, detail = latest
+    if "call_graph" in detail:
+        previous = saved["call_graph"] if saved is not None else call_index(old, policy, prior)
+        index = detail["call_graph"]
+        detail["call_graph"] = {**index, "changes": calls.changes(previous, index)}
     if args.sarif:
         (tools, before_issues), (new_tools, after_issues) = (read_sarif(root, p) for p in args.sarif)
         if tools != new_tools:
@@ -479,7 +555,9 @@ def review(root, args):
         current.extend(after_issues)
         detail["sarif"] = {"tools": tools, "findings": [len(before_issues), len(after_issues)]}
     delta = compare_findings(prior, current)
-    boundary_codes = {r["code"] for r in (*policy.boundary, *policy.pattern)} | {"ARCH06"}
+    boundary_codes = {r["code"] for r in (*policy.boundary, *policy.pattern, *policy.call_boundary)} | {
+        "ARCH06"
+    }
     report = {
         **detail,
         "base": revision,
@@ -516,6 +594,10 @@ def review_candidates(report):
     """Connect evidence by path, prioritizing edited code with more than one signal."""
     focus = set(report["changed"])
     paths = defaultdict(Counter)
+    for category, signal in (("functions", "similar_functions"), ("choices", "repeated_choices")):
+        for group in report["duplicates"][category]:
+            for path in {member["symbol"].rpartition(":")[0] for member in group}:
+                paths[path][signal] += 1
     for pair in report["duplicates"]["pairs"]:
         for path in {span["name"] for span in pair["spans"]}:
             paths[path]["clones"] += 1
@@ -613,12 +695,34 @@ def summarize_evidence(report):
             hot["recent"],
         )
     if "duplicates" in report:
-        print("Duplicate candidates", report["duplicates"]["counts"])
+        print(
+            "Duplicate candidates",
+            report["duplicates"]["counts"],
+            "matching Python bodies",
+            len(report["duplicates"]["functions"]),
+            "repeated choices",
+            len(report["duplicates"]["choices"]),
+        )
         for pair in report["duplicates"]["pairs"][:5]:
             print(pair["kind"], *[f"{s['name']}:{s['start']}" for s in pair["spans"]])
 
 
 def summarize_impact(report):
+    if index := report.get("call_graph"):
+        print(
+            "Python symbols",
+            len(index["nodes"]),
+            "links",
+            len(index["edges"]),
+            "unresolved",
+            len(index["unresolved"]),
+            "external",
+            index["external"],
+        )
+        for action, links in index["changes"].items():
+            print("Call graph", action, len(links))
+            for link in links[:5]:
+                print(*link)
     for change, bindings in report.get("bindings", {}).items():
         for path, owner, relation, target in bindings[:10]:
             print("Binding", change, path, owner, relation, target)
@@ -688,6 +792,9 @@ def parse_args():
         "--route", nargs=2, metavar=("FROM", "TO"), help="Find a shortest runtime import path"
     )
     parser.add_argument("--deep", action="store_true", help="Review clones, graph and history together")
+    parser.add_argument(
+        "--calls", action="store_true", help="Index Python calls and possible bindings across the checkout"
+    )
     parser.add_argument(
         "--impact",
         action="append",
@@ -769,7 +876,7 @@ def parse_args():
             args.sarif,
             args.benchmark,
             args.trace,
-            recording and (args.policy or args.acceptance_dir or args.scripts_dir),
+            recording and (args.calls or args.policy or args.acceptance_dir or args.scripts_dir),
         ]
     ):
         parser.error("capture a snapshot or coverage separately from analysis")

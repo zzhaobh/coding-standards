@@ -94,6 +94,23 @@ The call view combines the queried definitions. Direct Python calls, local Trito
 
 For one observed run, use a separate `--trace FILE --json` report and board. Each recorded device stream connects to the kernels it executed. Host calls and device work stay separate even when their time ranges overlap. Check profiler correlation IDs or application instrumentation before asserting a launch relationship. Trace IDs include recording locations and counts are local to that run. Compare untraced measurements separately. See [operator verification](../../engineering-review/references/evidence.md#verify-a-numerical-operation) for when to expand beyond the code view.
 
+## Inspect a Python call index
+
+Use the [indexed baseline and comparison](../../engineering-review/references/evidence.md#index-python-calls) for repeated code views. Both tools accept JSON and gzip files ending in `.gz`. Start with one relevant definition and use the same selection on every refresh. Without `--calls` a snapshot still shows imports.
+
+```bash
+focus='src/store/api.py:Checkout.submit'
+python -B "$BOARD" "$work/before.json.gz" "$work/submit.drawio" --calls --around "$focus" --depth 2
+python -B "$BOARD" "$work/current.json.gz" "$work/submit.drawio" --calls --around "$focus" --depth 2 --check
+# Inspect pending edits before repeating the last command without --check.
+python -B "$BOARD" "$work/change.json" --changes --mermaid
+python -B "$BOARD" "$MODEL" --affected-by "$work/change.json"
+```
+
+`--around` expands in both directions inside the `--include` selection. The default depth is one hop. Arrows retain their direction and evidence labels. Keep a small view and distinguish selection, registration, possible dispatch and actual execution. A single owner can have many callers.
+
+Use `--changes` on a comparison with changed relationships. It shows added and removed links, including deleted targets. An empty selection stops the update to protect the existing board. Review the model watches with `--affected-by`. The result includes paths at both ends of changed relationships. `linked_only` identifies paths whose content stayed the same. Recheck these consumers before deciding whether the higher-level design changed.
+
 ## Protect human edits
 
 - Treat `--check` as a dry run for managed source changes. Exit 0 means the requested operation succeeded, 1 means pending changes in check mode, and 2 means incomplete evidence, an unsupported file or an edit conflict. Read the added, removed and updated cell counts. A clean sync cannot validate a human label or business claim.

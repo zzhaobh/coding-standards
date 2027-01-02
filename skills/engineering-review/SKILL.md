@@ -1,6 +1,6 @@
 ---
 name: engineering-review
-description: Select and run checks during development, refactoring and review, from a numerical kernel to a shared framework or service. Trace callers, coupling, duplication and performance risk across languages. Compare Git revisions, snapshots, SARIF, coverage, traces and matched measurements.
+description: Select and run checks during development, refactoring and review, from a numerical kernel to a shared framework or service. Trace callers, repeated choices, coupling, duplication and performance risk. Compare Git revisions, indexed Python calls, SARIF, coverage, traces and measurements.
 ---
 
 # Engineering Review
@@ -52,7 +52,11 @@ Read `scope.checks` as suggestions from the available evidence. Reconcile them w
 
 Use `--impact path.py:Owner.method` or `--impact op.cu:LINE` for [calls and bindings](references/evidence.md#follow-a-decision). Repeat for related definitions. Distinguish Python calls, registered callbacks and native candidates. Check ambiguity and incomplete parses. Use the project's compiler, build graph or language server for missing evidence. Inspect `boundaries` and `graph.forwarders` for Python design changes.
 
-When a shared design or whiteboard is in scope, pass the JSON report to [Architecture Design](../architecture-design/SKILL.md) if available. Use `--refresh FILE` to update a local import snapshot on stdout, keeping the original baseline intact. Check changed relationships against an actual caller and its failure case. In a parallel change, review the merged result against the common baseline so a dependency cycle or duplicated policy spanning two patches stays visible.
+For repeated Python reviews, [index calls](references/evidence.md#index-python-calls) with `--calls --snapshot` before editing. Compare `--since FILE --json` and inspect added and removed paths, registrations, candidates and unresolved sites. Use `--policy FILE` for agreed import or call boundaries. Verify a critical edge with `--impact` or a focused test.
+
+When a shared design or whiteboard is in scope, pass the JSON report to [Architecture Design](../architecture-design/SKILL.md) if available. Use `--refresh FILE` to update a local snapshot on stdout, keeping the original baseline intact. Check changed relationships against an actual caller and its failure case. In a parallel change, review the merged result against the common baseline so a dependency cycle or duplicated policy spanning two patches stays visible.
+
+For a new variant, [check Single Choice](references/evidence.md#check-single-choice). Locate the authoritative decision. Use `--deep` to compare `duplicates.choices` and `duplicates.functions` with callers and history. Report the concrete failure if one site lags behind. Show which production branches the next variant can avoid. Preserve independent validation and tests. Never use file count or a candidate match as a pass condition.
 
 For each candidate, name the domain term, its owner, the result consumers need, and the invariant behind that result. Sketch the current call path and the proposed shorter path. Mentally remove the module. If every caller would have to learn the same state transition, keep the operation together. If only a rename disappears, try a direct call. Check whether another supported implementation fits without changing unrelated callers.
 

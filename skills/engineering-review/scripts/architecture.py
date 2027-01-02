@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+
+import calls
 
 
 def module(path: str) -> str:
@@ -86,6 +89,7 @@ class Policy:
     scripts: str = ""
     private_packages: tuple[str, ...] = ()
     boundary: tuple[dict, ...] = ()
+    call_boundary: tuple[dict, ...] = ()
     pattern: tuple[dict, ...] = ()
 
     def __post_init__(self):
@@ -95,7 +99,7 @@ class Policy:
         if isinstance(self.private_packages, str):
             raise ValueError("private_packages must be a list")
         codes = {"ARCH06"}
-        for rule in self.boundary:
+        for rule in (*self.boundary, *self.call_boundary):
             validate_rule(rule, codes, {"targets"})
             targets = rule["targets"]
             if (
@@ -160,6 +164,92 @@ def forwarded_call(node):
     return None
 
 
+def return_shape(body):
+    """Compare a terminal guard and a conditional expression with the same branches."""
+    match body:
+        case [*prefix, ast.If(test, [ast.Return(a)], []), ast.Return(b)]:
+            pass
+        case [*prefix, ast.If(test, [ast.Return(a)], [ast.Return(b)])]:
+            pass
+        case [*prefix, ast.Return(ast.IfExp(test, a, b))]:
+            pass
+        case _:
+            return body
+    if a is None or b is None:
+        return body
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        test, a, b = test.operand, b, a
+    return [*prefix, ast.Return(ast.IfExp(test, a, b))]
+
+
+def function_key(node):
+    """Fingerprint executable structure with consistent local renaming. Never emit source text."""
+    body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
+    tree = ast.Module(body=return_shape(body), type_ignores=[])
+    parts = list(ast.walk(tree))
+    scoped = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Nonlocal, ast.Global)
+    if len(parts) < 18 or any(isinstance(item, scoped) for item in parts):
+        return None
+    args = node.args
+    ordered = (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg)
+    names = {arg.arg: ("parameter", i) for i, arg in enumerate(ordered) if arg}
+    for part in parts:
+        if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+            names.setdefault(part.id, ("local", len(names)))
+
+    # Keep field boundaries, API names, literals and operand roles. Never modify the shared AST.
+    def shape(part):
+        if isinstance(part, ast.Name) and part.id in names:
+            return ("local", names[part.id], type(part.ctx).__name__)
+        if isinstance(part, ast.AST):
+            return (type(part).__name__, tuple((k, shape(v)) for k, v in ast.iter_fields(part)))
+        if isinstance(part, list):
+            return tuple(map(shape, part))
+        return part
+
+    return hashlib.sha256(repr((type(node).__name__, shape(tree))).encode()).digest()
+
+
+def alternatives(node):
+    """Collect comparable literal sets. Mixed selectors and computed cases are inconclusive."""
+    match node:
+        case ast.Subscript(value, ast.Tuple(items)) if calls.dotted(value) in {"Literal", "typing.Literal"}:
+            return items
+        case ast.Dict(keys, values) if all(isinstance(v, (ast.Name, ast.Attribute)) for v in values):
+            return keys
+        case ast.Match(_, cases):
+            items = []
+            for case in cases:
+                match case:
+                    case ast.match_case(ast.MatchValue(value), None):
+                        items.append(value)
+                    case ast.match_case(ast.MatchAs(None, None), None):
+                        continue
+                    case _:
+                        return []
+            return items
+        case ast.If():
+            return branch_values(node)
+    return []
+
+
+def branch_values(node):
+    items = []
+    selector = ""
+    while isinstance(node, ast.If):
+        match node.test:
+            case ast.Compare(left, [ast.Eq()], [value]):
+                name = calls.dotted(left)
+                if not name or (selector and name != selector):
+                    return []
+                selector = name
+                items.append(value)
+            case _:
+                return []
+        node = node.orelse[0] if len(node.orelse) == 1 else None
+    return items
+
+
 def operator_bindings(tree, graph, path):
     """Describe explicit local dispatch separately from direct language-server calls."""
     names = {
@@ -216,10 +306,15 @@ def dispatch(call, names, kernels, operators, owner):
 
 
 class Graph:
-    def __init__(self, sources: dict[str, bytes], paths: set[str], policy: Policy):
+    def __init__(
+        self, sources: dict[str, bytes], paths: set[str], policy: Policy, *, indexed=False, clones=False
+    ):
         self.lines = {p: len(content.splitlines()) for p, content in sources.items()}
         self.cli, self.edges, self.typing = set(), set(), set()
         self.operators = {}
+        self.facts = {}
+        self.clones = defaultdict(list)
+        self.choices = defaultdict(list)
         self.findings, self.forwarders = [], []
         self.functions, self.names, self.locations = {}, {}, {}
         self.symbols = defaultdict(list)
@@ -241,10 +336,33 @@ class Graph:
                     self.operators[path] = links
             for ref in imports(path.removeprefix(source_root), tree, modules):
                 self.add_import(path, ref, modules, policy)
+            if indexed:
+                self.facts[path] = calls.collect(tree, self.names[path], path)
+            if clones:
+                self.index_clones(path, tree)
         self.resolve_script_imports()
         self.typing -= self.edges
         self.edges |= self.typing
         self.findings.extend(policy.findings(self, sources))
+
+    def index_clones(self, path, tree):
+        nested = {n.orelse[0] for n in ast.walk(tree) if isinstance(n, ast.If) and len(n.orelse) == 1}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if key := function_key(node):
+                    name = self.scope(path, node.lineno)
+                    self.clones[key].append(
+                        {"symbol": f"{path}:{name}", "line": node.lineno, "end": node.end_lineno}
+                    )
+            if node in nested and isinstance(node, ast.If):
+                continue
+            items = alternatives(node)
+            values = {v.value for v in items if isinstance(v, ast.Constant) and isinstance(v.value, str)}
+            if len(values) >= 2 and len(values) == len(items):
+                name = self.scope(path, node.lineno) or "<module>"
+                self.choices[frozenset(values)].append(
+                    {"symbol": f"{path}:{name}", "line": node.lineno, "kind": type(node).__name__}
+                )
 
     @property
     def python_paths(self):
@@ -304,6 +422,9 @@ class Graph:
                     continue
                 self.edges.add(edge)
                 self.locations.setdefault(edge, ref.line)
+                if source in self.facts:
+                    package = self.names[source].rpartition(".")[0]
+                    calls.resolve_sibling(self.facts[source], ref.target, f"{package}.{ref.target}")
                 if source.rpartition("/")[0] == target.rpartition("/")[0]:
                     pending.append(target)
 

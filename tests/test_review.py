@@ -64,6 +64,220 @@ class ReviewTest(unittest.TestCase):
         self.commit()
         self.assertEqual(self.review("--base", "HEAD~1")["changed"], ["next.py"])
 
+    def test_call_index_relinks_unedited_callers_and_ignores_line_moves(self):
+        self.write("src/pkg/a.py", "def send(): pass\ndef wait(): pass\n")
+        self.write("src/pkg/__init__.py", "from .a import send as action\n__all__ = ['action']\n")
+        self.write("src/use.py", "from pkg import action as go\ndef run(): go(); go()\n")
+        self.commit()
+        before = self.review("--calls", "--snapshot")
+        saved = self.write("before.json", json.dumps(before))
+        edge = ["src/use.py:run", "calls", "src/pkg/a.py:send"]
+        self.assertIn([*edge, 2], before["call_graph"]["edges"])
+        self.write("src/use.py", "\nfrom pkg import action as go\ndef run(): go(); go()\n")
+        shift = self.review("--since", saved)
+        self.assertEqual(shift["call_graph"]["changes"], {"added": [], "removed": []})
+        self.write("src/pkg/__init__.py", "from .a import wait as action\n__all__ = ['action']\n")
+        actual = self.review("--refresh", saved)
+        self.assertEqual(actual, self.review("--calls", "--snapshot"))
+        report = self.review("--since", saved)
+        self.assertEqual(report["call_graph"]["changes"]["removed"], [edge])
+        self.assertIn("src/use.py", report["scope"]["consumers"])
+        zipped = self.root / "calls.json.gz"
+        zipped.write_bytes(gzip.compress(saved.read_bytes()))
+        self.assertEqual(self.review("--refresh", zipped), actual)
+        self.assertEqual(self.review("--since", zipped), report)
+        self.assertIn([*edge[:2], "src/pkg/a.py:wait", 3], actual["call_graph"]["edges"])
+        (self.root / "src/pkg/a.py").unlink()
+        deleted = self.review("--refresh", saved)
+        self.assertEqual(deleted, self.review("--calls", "--snapshot"))
+        self.assertNotIn(edge[2], deleted["call_graph"]["nodes"])
+        self.assertEqual(json.loads(saved.read_bytes()), before)
+        plain = self.write("plain.json", json.dumps(self.review("--snapshot")))
+        self.review("--since", plain, "--calls", expected=2)
+
+    def test_dispatch_evidence_is_distinct_and_shadows_do_not_become_direct_calls(self):
+        self.write(
+            "ops.py",
+            "class Base:\n    def run(self): pass\nclass Fast(Base): pass\n"
+            "class Slow(Base):\n    def run(self): pass\n"
+            "def make(): return Fast()\ndef hook(): pass\n",
+        )
+        self.write(
+            "run.py",
+            """from ops import hook, make, Base
+table = {"fast": hook}
+def invoke(x: Base, hooks):
+    hooks.register_hook(hook)
+    table["fast"]()
+    table[x]()
+    make().run()
+    x.run()
+def shadow(hook):
+    hook()
+""",
+        )
+        self.commit()
+        graph = self.review("--calls")["call_graph"]
+        edges = graph["edges"]
+        self.assertIn(["run.py:invoke", "registers", "ops.py:hook", 4], edges)
+        self.assertIn(["run.py:invoke", "may call", "ops.py:hook", 5], edges)
+        self.assertIn(["run.py:invoke", "calls", "ops.py:make", 7], edges)
+        self.assertIn(["run.py:invoke", "may call", "ops.py:Base.run", 7], edges)
+        self.assertIn(["run.py:invoke", "may call", "ops.py:Slow.run", 8], edges)
+        self.assertFalse(
+            any(e[0] == "run.py:shadow" or (e[0] == "run.py:invoke" and e[3] == 6) for e in edges)
+        )
+        self.assertTrue(any(e[0] == "run.py:shadow" for e in graph["unresolved"]))
+
+    def test_keyed_and_computed_registrations_do_not_claim_execution(self):
+        self.write(
+            "install.py",
+            """from external import plugins
+@plugins.register("job")
+def execute(): pass
+def build(layers, key):
+    def release(): pass
+    layers[-1].register_forward_hook(release)
+    plugins["job"]()
+    plugins[key]()
+""",
+        )
+        self.commit()
+        result = self.review("--calls")["call_graph"]
+        self.assertIn(["install.py:build", "registers", "install.py:build.release", 6], result["edges"])
+        self.assertIn(["install.py:<module>", "registers", "install.py:execute", 2], result["edges"])
+        self.assertIn(["install.py:build", "may call", "install.py:execute", 7], result["edges"])
+        self.assertFalse(any(x[3] == 8 for x in result["edges"]))
+        self.assertTrue(any(row[2] == 8 for row in result["unresolved"]))
+
+    def test_call_policy_reports_a_witness_but_never_gates_on_registration(self):
+        policy = self.write(
+            "calls.toml",
+            """[[call_boundary]]
+code = "FLOW"
+source = "api.submit"
+targets = ["backend.write"]
+reason = "Submit cannot write"
+""",
+        )
+        self.write("backend.py", "def write(): pass\n")
+        self.write("bridge.py", "from backend import write\ndef save(reg): reg.register(write)\n")
+        self.write("api.py", "from bridge import save\ndef submit(reg): save(reg)\n")
+        self.commit()
+        before = self.review("--policy", policy, "--snapshot")
+        self.assertFalse(before["issues"])
+        saved = self.write("calls.json", json.dumps(before))
+        self.write("bridge.py", "from backend import write\ndef save(reg): write()\n")
+        report = self.review("--since", saved, "--policy", policy, expected=1)
+        self.assertEqual(
+            self.review("--policy", policy, "--refresh", saved),
+            self.review("--policy", policy, "--snapshot"),
+        )
+        (violation,) = report["delta"]["new"]
+        self.assertEqual((violation["path"], violation["line"], violation["rule"]), ("api.py", 2, "FLOW"))
+        self.assertIn("bridge.py:save", violation["message"])
+        self.assertIn("backend.py:write", violation["message"])
+
+    def test_function_clones_keep_operation_constant_and_receiver_identity(self):
+        self.write(
+            "rules.py",
+            """def small(items):
+    total = 0
+    for row in items:
+        if row.active:
+            total += row.price
+    return total
+
+def other(entries):
+    cost = 0
+    for x in entries:
+        if x.active:
+            cost += x.price
+    return cost
+""",
+        )
+        self.write(
+            "variants.py",
+            (self.root / "rules.py")
+            .read_text()
+            .replace("+= row.price", "-= row.price")
+            .replace("cost = 0", "cost = 100"),
+        )
+        self.commit()
+        report = self.review("--deep")
+        groups = report["duplicates"]["functions"]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual([m["symbol"] for m in groups[0]], ["rules.py:other", "rules.py:small"])
+        self.assertNotIn("row.price", json.dumps(groups))
+
+    def test_deep_review_locates_repeated_choices_without_treating_them_as_violations(self):
+        self.write("config.py", 'from typing import Literal\nMode = Literal["fast_lane", "safe_lane"]\n')
+        self.write(
+            "dispatch.py",
+            """def select(mode):
+    match mode:
+        case "safe_lane": return 1
+        case "fast_lane": return 2
+        case _: raise ValueError(mode)
+def route(key):
+    if key == "fast_lane": return 5
+    elif key == "safe_lane": return 3
+def independent(x, y):
+    if x == "fast_lane": return 3
+    elif y == "safe_lane": return 5
+def partial():
+    return {"fast_lane": int, "safe_lane": float, "extra": str}
+def restricted(x):
+    match x:
+        case "safe_lane": return 1
+        case "fast_lane": return 2
+        case "extra" if x: return 3
+def lookup():
+    return {"safe_lane": float, "fast_lane": int}
+""",
+        )
+        self.commit()
+        report = self.review("--deep")
+        (group,) = report["duplicates"]["choices"]
+        self.assertEqual(
+            {m["symbol"] for m in group},
+            {"config.py:<module>", "dispatch.py:select", "dispatch.py:route", "dispatch.py:lookup"},
+        )
+        self.assertNotIn("fast_lane", json.dumps(group))
+        self.assertTrue(all(m["line"] > 0 for m in group))
+
+    def test_duplicate_candidates_recognize_alternative_return_forms(self):
+        self.write(
+            "cost.py",
+            """def price(order, fee):
+    if not order.open:
+        return order.original - fee
+    return order.total + fee
+def quote(cart, tax):
+    return cart.total + tax if cart.open else cart.original - tax
+def wrong(cart, tax):
+    return cart.total + tax if cart.open else tax - cart.original
+""",
+        )
+        self.commit()
+        (group,) = self.review("--deep")["duplicates"]["functions"]
+        self.assertEqual({item["symbol"] for item in group}, {"cost.py:price", "cost.py:quote"})
+
+    def test_package_relative_import_and_colliding_roots_do_not_cross_wire_calls(self):
+        self.write("pkg/__init__.py", "from . import util as util\n")
+        self.write("pkg/util.py", "def work(): pass\n")
+        self.write("src/twin.py", "def action(): pass\n")
+        self.write("twin.py", "def action(): pass\n")
+        self.write(
+            "run.py",
+            "from pkg import util\nfrom twin import action\ndef do():\n    util.work()\n    action()\n",
+        )
+        self.commit()
+        graph = self.review("--calls")["call_graph"]
+        self.assertIn(["run.py:do", "calls", "pkg/util.py:work", 4], graph["edges"])
+        self.assertFalse(any(e[2].endswith(":action") for e in graph["edges"]))
+        self.assertIn(["run.py:do", "action", 5, "calls"], graph["unresolved"])
+
     def test_all_worktree_changes_and_no_writes(self):
         self.write("a.py", decisions(3))
         self.git("add", "a.py")
@@ -187,6 +401,15 @@ class ReviewTest(unittest.TestCase):
         self.write("cli/compute.py", "def step(): return 3\n")
         self.write("cli/unrelated.py", "from compute import step as step\n")
         self.commit()
+        indexed = self.review("--calls", "--snapshot")
+        saved = self.write("indexed.json", json.dumps(indexed))
+        self.assertEqual(
+            indexed["call_graph"]["edges"],
+            [
+                ["cli/helper.py:run", "calls", "cli/compute.py:step", 2],
+                ["cli/task.py:<module>", "calls", "cli/helper.py:run", 3],
+            ],
+        )
         snap = self.review("--snapshot")
         base = self.write("before.json", json.dumps(snap))
         self.assertEqual(
@@ -198,6 +421,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(self.review("--refresh", base), self.review("--snapshot"))
         self.assertEqual(self.review("--since", base)["scope"], self.review()["scope"])
         self.write("cli/task.py", "print(1)\n")
+        self.assertEqual(self.review("--refresh", saved)["call_graph"]["edges"], [])
         removed = self.review("--refresh", base)
         self.assertEqual(removed["edges"], [])
         self.assertEqual(removed, self.review("--snapshot"))

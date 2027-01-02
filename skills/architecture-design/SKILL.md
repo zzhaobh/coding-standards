@@ -1,6 +1,6 @@
 ---
 name: architecture-design
-description: Choose a design and verification scope for a software change, from one operator or API to a framework or distributed system. Review ownership, execution paths and refactors. Maintain C4, draw.io, Mermaid and C4-PlantUML views when useful.
+description: Choose a design and verification scope for a software change, from one operator or API to a framework or distributed system. Locate extension points, check who owns each choice and trace execution paths. Maintain C4, draw.io, Mermaid and C4-PlantUML views when useful.
 ---
 
 # Architecture Design
@@ -26,6 +26,16 @@ Read the [C4 field guide](references/c4.md) when choosing a view, drawing bounda
 - Keep **current behavior**, **proposed design** and **observed execution** distinguishable. Attach a path and qualified symbol, contract, deployment manifest or recording to a claim. Mark unresolved dispatch or ownership as unknown and name the check that would resolve it.
 - Reuse a shared set of stable IDs across views. Show one level of detail per question. Derive a closer view when a reader needs to see inside a boundary. File imports and language-server calls describe code. Establish system and component ownership separately.
 - For a refactor, compare keeping the current owner, removing the indirection, and moving the decision behind an existing contract. Exercise a second implementation or failure case. A useful boundary hides a decision, state transition or dependency from its callers. Explain what code can disappear and what stays local.
+
+## Rehearse the next extension
+
+When a feature adds a variant of an existing capability, name the decision that varies and the **one place a maintainer would go to add the next variant**. Apply [Single Choice](https://bertrandmeyer.com/wp-content/upLoads/OOSC2.pdf#page=93) to each independent decision. Keep any exhaustive list with its owner. Consumers use the selected behavior or capability. An open collection of plugins can share one discovery contract without a central list.
+
+1. Trace one current variant from selection through use and rejection. Locate the authoritative declaration, binding and consumers. Prefer an existing function, type or configuration. A small closed set can use one local switch. Introduce a hook only for a real need for independent implementations.
+2. Try a plausible sibling with the same contract. Predict which production decisions change and which callers stay untouched. If the parser, scheduler and exporter must each learn another format name, find the repeated decision. Derive validation and help from the owner's data when their semantics agree.
+3. Check a supported variant and an unknown or unsupported one at a real caller. Keep independent protocol, security and compatibility decisions explicit. A new capability or a changed contract can legitimately require coordinated edits. Count independent decisions, never files. Keep tests, migrations and documentation wherever their owners need them.
+
+When a diagram helps, mark the owner, binding and stable consumers on the existing view. Use a [focused call view](references/boards.md#inspect-a-python-call-index) to compare the predicted and actual change. Skip new registries, wrappers and diagrams that add no decision or evidence.
 
 ## Coordinate concurrent work
 
