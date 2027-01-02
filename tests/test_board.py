@@ -179,6 +179,22 @@ class BoardTest(unittest.TestCase):
         self.data["nodes"]["buyer"]["name"] = "Buyer\n!include https://example.invalid"
         self.run_board("--plantuml", expected=2)
 
+    def test_system_context_excludes_peer_traffic_and_keeps_both_directions(self):
+        self.data = json.loads((SKILL / "references/landscape.json").read_bytes())
+        self.data["edges"].append(["support", "Calls carrier", "carrier"])
+        context = self.run_board("--context", "tracking", "--plantuml")
+        self.assertIn("System(n_tracking,", context)
+        self.assertIn("System_Ext(n_checkout,", context)
+        self.assertIn("Rel(n_support, n_tracking,", context)
+        self.assertIn("Rel(n_tracking, n_carrier,", context)
+        self.assertNotIn("Rel(n_support, n_carrier,", context)
+        self.assertNotIn("Enterprise_Boundary", context)
+        self.assertNotIn("n_buyer", context)
+        self.run_board("--context", "buyer", "--mermaid", expected=2)
+        self.data["nodes"]["carrier"]["kind"] = "Component"
+        self.run_board("--context", "tracking", self.board, expected=2)
+        self.assertFalse(self.board.exists())
+
     def test_components_require_explicit_technology_and_a_real_model(self):
         self.run_board("--plantuml", expected=2)
         self.data["nodes"] = {

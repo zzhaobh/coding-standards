@@ -9,7 +9,9 @@ Start with the decision the reader needs to make. Identify one real actor, entry
 
 ## Establish the boundary
 
-If the change crosses systems, start with the [system landscape walkthrough](references/c4.md#start-with-a-system-landscape). Identify the providers and consumers before assigning work. Zoom into the system whose contract changes. Stay local for an implementation-only edit.
+If the change crosses systems, start with the [system landscape walkthrough](references/c4.md#start-with-a-system-landscape). Identify the providers and consumers before assigning work. Use `--context SYSTEM` for a focused view. Stay local for an implementation-only edit.
+
+For multiple views, reuse the project's model and derive the views from it. The [worked example](references/c4.md#verify-one-model-across-views) connects six views and a code-level check. Run the project's model validator, challenge the failure path and check what the renderer actually produced. Keep dependencies on optional modeling tools out of simple edits.
 
 Read the [C4 field guide](references/c4.md) when choosing a view, drawing boundaries or evaluating a proposed split. Trace one scenario from the external contract to the operation that changes state. Check the deployment configuration, owning team, public types, tests and recovery path. Identify who owns each decision, who supplies the inputs, and who observes the result.
 
@@ -29,6 +31,6 @@ Use [$engineering-review](../engineering-review/SKILL.md) when present to obtain
 
 ## Verify the design
 
-1. Read each arrow as a sentence. Check the direction, evidence and protocol. Compare adjacent levels for missing or contradictory relationships. Render the result and inspect labels, crossings and legibility. Run the [review checks](references/c4.md#review-a-shared-design).
+1. Read each arrow as a sentence. Check the direction, evidence and protocol. Compare adjacent levels for missing or contradictory relationships. Render the result and inspect labels, crossings and legibility. Run the [review checks](references/c4.md#review-a-shared-design) and [follow the change through the affected views](references/c4.md#decide-what-to-refresh).
 2. Break the proposed contract mentally or in a focused test. Name the consumer that fails. Check success, error and recovery behavior, plus matched performance evidence for a hot path. A graph cannot prove coverage, throughput or safe deletion.
 3. Report the decision, affected views, source evidence, remaining uncertainty and next verification. For implementation planning, give each change an owner, affected contract, removal or migration step, and observable acceptance test. Avoid creating a new module for each diagram box.

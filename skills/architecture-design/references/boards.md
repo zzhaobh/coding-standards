@@ -20,7 +20,7 @@ Open the uncompressed `.drawio` file in a local editor. Move a shape, reroute an
 - `title` names the level, scope and arrow convention. `nodes` maps stable IDs to typed elements or simple display labels. Use the typed form for C4. Use `\n` for line breaks in plain labels.
 - `edges` contains directed triples in source, verb, target order. A verb identifies a relationship. A changed verb replaces that connector. Keep the key for a renamed display label. Changing a key retires the old identity.
 - Optional `watch` maps IDs to lists of repository-relative source globs. The CLI uses case-sensitive shell matching with `*` spanning slashes. Watches identify candidates. They make no claim about runtime behavior. Confirm changes in configuration, deployment and unsupported file formats separately.
-- Use repeated `--include 'glob'` for the union of matching IDs. Only relationships between included nodes remain. Add `--around ID` to keep a node and its immediate neighbors inside that selection. Keep the same filters and source kind when updating an existing file. A narrower filter can intentionally remove cells. Inspect `--check` before writing.
+- Use repeated `--include 'glob'` for the union of matching IDs. Only relationships between included nodes remain. Add `--around ID` to keep a node, its immediate neighbors and their mutual edges inside that selection. For a typed landscape use `--context SYSTEM` to retain only direct incoming and outgoing interactions. Other systems become external relative to this focus. Keep the same filters and source kind when updating an existing file. A narrower filter can intentionally remove cells. Inspect `--check` before writing.
 - `--mermaid` prints a standalone flowchart derived from the evidence. Use it in a Mermaid code fence or render it with an existing renderer. It does not copy hand-drawn annotations or positions from draw.io.
 
 ## Render C4-PlantUML locally
@@ -43,7 +43,7 @@ Use plain identifier keys and give each node a `kind`, `name` and `description`.
 
 Use plain, single-line text for C4 fields and relationship labels. The exporter rejects directive characters and arbitrary macro names. It refuses inferred C4 output from a call graph. Preserve the model as the shared source. Compare generated text before replacing a hand-edited file. Use local standard library includes and keep private diagrams off public renderers.
 
-Use native PlantUML for a scenario, topology or code view where static edges leave out essential information. Keep the same aliases, confirm the ordering or placement from evidence, and maintain these views separately.
+For several views of one system, prefer [validated projections of a shared model](c4.md#verify-one-model-across-views). If the project already maintains native PlantUML, keep the same aliases and confirm ordering or placement from evidence.
 
 - [Dynamic](https://github.com/plantuml-stdlib/C4-PlantUML#dynamic-diagram) uses `!include <C4/C4_Dynamic>` and `Rel(n_api, n_events, "Publishes the committed ID", $index=Index())`. Declare the participants first. An arrow in a static view does not establish event order.
 - [Deployment](https://github.com/plantuml-stdlib/C4-PlantUML#deployment-diagram) uses `!include <C4/C4_Deployment>` and `Deployment_Node` blocks for the chosen environment and its actual instances.
@@ -63,7 +63,8 @@ For [a change across systems](c4.md#start-with-a-system-landscape), use one land
 ```bash
 landscape="$SKILLS/architecture-design/references/landscape.json"
 python3.12 -B "$BOARD" "$landscape" "$work/landscape.drawio"
-python3.12 -B "$BOARD" "$landscape" --around checkout --mermaid
+python3.12 -B "$BOARD" "$landscape" --context checkout --mermaid
+python3.12 -B "$BOARD" "$landscape" "$work/context.drawio" --context checkout
 printf '%s\n' '{"changed":["contracts/order-v2.ts"]}' > "$work/event.json"
 python3.12 -B "$BOARD" "$landscape" --affected-by "$work/event.json"
 ```

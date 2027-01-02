@@ -61,6 +61,8 @@ def node_label(node):
         return node
     kind = C4_KINDS[node["kind"]]
     if node["kind"].startswith(("Component", "Container")):
+        if not node["technology"].strip():
+            raise ValueError("Identify the technology for each container and component")
         kind += " · " + node["technology"]
     if not node["name"].strip() or not node["description"].strip():
         raise ValueError("Describe the name and responsibility of each C4 element")
@@ -91,6 +93,24 @@ def evidence(data):
         {k: node_label(v) for k, v in data["nodes"].items()},
         set(map(tuple, data["edges"])),
     )
+
+
+def system_context(data, focus):
+    """Re-scope landscape peers relative to a single system. Keep only its real interactions."""
+    model = data["nodes"]
+    if model[focus]["kind"] not in ("System", "System_Ext"):
+        raise ValueError("Select a software system for a context view")
+    edges = [e for e in data["edges"] if focus in (e[0], e[2]) and e[0] != e[2]]
+    nodes = {focus: {**model[focus], "kind": "System"}}
+    for key in sorted({k for a, _, b in edges for k in (a, b)} - {focus}):
+        peer = model[key]
+        if peer["kind"] in ("Person", "Person_Ext"):
+            nodes[key] = peer
+        elif peer["kind"] in ("System", "System_Ext"):
+            nodes[key] = {**peer, "kind": "System_Ext"}
+        else:
+            raise ValueError("Keep implementation details in the container or component view")
+    return {"title": f"System context · {model[focus]['name']}", "nodes": nodes, "edges": edges}
 
 
 def view(data, include, around):
@@ -355,7 +375,9 @@ def main():
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("board", type=Path, nargs="?", help="Editable, uncompressed .drawio file")
     parser.add_argument("--include", action="append", help="Keep matching IDs (repeatable shell glob)")
-    parser.add_argument("--around", help="Include one ID and its immediate neighbors")
+    focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--around", help="Include one ID and its immediate neighbors")
+    focus.add_argument("--context", help="Project one system and its direct interactions from a landscape")
     parser.add_argument("--check", action="store_true", help="Report drift without writing")
     output.add_argument("--mermaid", action="store_true", help="Print Mermaid instead of editing a board")
     output.add_argument("--plantuml", action="store_true", help="Print C4-PlantUML for a typed model")
@@ -363,10 +385,14 @@ def main():
     args = parser.parse_args()
     if args.check and not args.board:
         parser.error("--check needs a .drawio board")
-    if args.affected_by and (args.include or args.around):
+    if args.affected_by and (args.include or args.around or args.context):
         parser.error("Check watches across the complete model without view filters")
+    if args.context and args.include:
+        parser.error("A system context includes all direct interactions. Use --around for a filtered view")
     try:
         data = json.loads(args.evidence.read_bytes())
+        if args.context:
+            data = system_context(data, args.context)
         selected = view(data, args.include, args.around)
         if args.affected_by:
             print(json.dumps(affected(data, json.loads(args.affected_by.read_bytes())), sort_keys=True))
@@ -378,7 +404,7 @@ def main():
             print(*plantuml(data, *selected), sep="\n")
             return 0
         return sync(args.board, selected, args.check)
-    except (OSError, ET.ParseError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (OSError, ET.ParseError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
         print(f"Board incomplete: {error}", file=sys.stderr)
         return 2
 

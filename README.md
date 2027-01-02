@@ -76,11 +76,14 @@ Use this [system landscape](skills/architecture-design/references/landscape.json
 | Retail operations | [landscape.drawio](examples/landscape.drawio) | [landscape.puml](examples/landscape.puml) |
 | Order placement | [checkout.drawio](examples/checkout.drawio) | [checkout.puml](examples/checkout.puml) |
 
+For a change spanning several views, follow the [C4 walkthrough](skills/architecture-design/references/c4.md#verify-one-model-across-views). One [Structurizr workspace](skills/architecture-design/references/review.dsl) describes a sample review service through a system landscape, system context, containers, components, publication sequence and staging deployment. A separate on-demand check follows the actual review CLI into its source code.
+
 Open the [editable checkout whiteboard](examples/checkout.drawio) in draw.io. Its [source model](skills/architecture-design/references/checkout.json) describes a synthetic system with an API, a database, a topic and a worker. The [board CLI](skills/architecture-design/scripts/board.py) uses Python 3.12+ alone for a reviewed model. From the clone, reproduce the example or render a real call path through this repository.
 
 ```bash
 work="$(mktemp -d)"
 model="$SKILLS/architecture-design/references/checkout.json"
+python -B "$BOARD" "$SKILLS/architecture-design/references/landscape.json" --context checkout --mermaid
 python -B "$BOARD" "$model" "$work/checkout.drawio"
 python -B "$BOARD" "$model" --mermaid > "$work/checkout.mmd"
 python -B "$BOARD" "$model" --plantuml > "$work/checkout.puml"

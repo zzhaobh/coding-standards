@@ -39,6 +39,8 @@ This changes a behavioral contract without creating an extra service or inventin
 
 ## Integrate once
 
+For the [shared C4 workspace](review.dsl), the lead owns the model and the publication guarantee. The worker owner checks persistence before status publication. The deployment owner verifies whether a failed runner can recover the report. The source reviewer checks the analysis call path. They exchange the same revision and view keys. If the report location changes, notify the persistence and recovery owners. Revisit the system context only if the consumer's contract changes.
+
 1. Check each patch against the latest shared contract. Integrate providers before consumers where compatibility permits. Keep unrelated edits intact. Remove superseded paths only when the last consumer has migrated.
 2. Compare the merged checkout with the original baseline using `engineering-review`. Inspect new indirect paths, duplicate decisions, test gaps and unexpected changes outside assigned scopes. A per-agent pass cannot detect a cycle formed by two independent changes.
 3. The model owner reviews `--affected-by` and unmatched changes, then updates the shared model and affected boards once. Re-read any human edits before syncing. Record a significant decision with its alternatives, reason and reversal condition in the project's existing plan or decision log.

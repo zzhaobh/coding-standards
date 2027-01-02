@@ -26,6 +26,8 @@ The [C4 field guide](skills/architecture-design/references/c4.md) distills [Simo
 
 ## Tools and concepts
 
+- [Structurizr DSL](https://docs.structurizr.com/dsl/language), [validation](https://docs.structurizr.com/validate) and [export](https://docs.structurizr.com/export) inform the original [example workspace](skills/architecture-design/references/review.dsl). We tested the optional local commands with the 2026.09.19 distribution. Neither the runtime nor its dependencies are redistributed.
+
 - [Ruff C901](https://docs.astral.sh/ruff/rules/complex-structure/), [branch count](https://docs.astral.sh/ruff/rules/too-many-branches/) and [statement count](https://docs.astral.sh/ruff/rules/too-many-statements/) provide measured values. The CLI invokes an installed Ruff executable. The delta comparison belongs to this project.
 - [Import Linter contracts](https://import-linter.readthedocs.io/en/stable/contract_types/) and [Grimp import graphs](https://grimp.readthedocs.io/en/stable/usage.html) inform dependency direction and reachability. The analyzer uses Grimp for reachability, candidate cycle cuts, and shortest import paths. It builds the graph directly from the source snapshots, including uninstalled packages.
 - [GitHub's SARIF field reference](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support) informs the local reader for SARIF 2.1.0. It consumes explicit results and physical locations without running a project linter.
